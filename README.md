@@ -181,6 +181,18 @@ verification 仍在宿主机运行，并在结果中与 Agent 命令位置明确
 [执行隔离评测](docs/experiments/execution-isolation.md)。这是执行后端 A/B，不是 Docker
 绝对安全性证明，也不包含独立的宿主环境变量泄露实验。
 
+Benchmark v2 进一步记录定位效率与探索成本。它在同一 Core Suite 上对照 `search`
+和 `repo-map`，从 Trace 与最终工作区推导首次命中正确文件的步骤、失败读取次数、
+补丁字节数和改动文件数，不根据模型的自然语言总结臆测定位结果：
+
+```powershell
+.\.venv\Scripts\python.exe benchmarks\benchmark_v2.py --mode scripted --suite core --repeat 1
+```
+
+报告同时保留步骤、工具调用、耗时和可用的模型 token 用量；字符/字节指标不是 token
+估算，也不代表 Agent 泛化能力。方法、字段定义和验证后的实际结果见
+[Benchmark v2 实验记录](docs/experiments/benchmark-v2.md)。
+
 ## 安全边界
 
 Xi 将“是否允许工具调用”的 Policy 与“如何执行操作”的 Executor 分开。默认

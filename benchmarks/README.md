@@ -247,3 +247,40 @@ Compare 产物按一次实验隔离：
 ├── report.json              # 机器可读原始调用与聚合统计
 └── report.md                # 面试/研究记录可直接阅读的对比表
 ```
+
+## Benchmark v2：定位效率指标
+
+Benchmark v2 在既有 Case/Suite Runner 之上增加可解释的探索成本指标，不改变
+AgentRuntime 主循环，也不复制执行或评分逻辑。它默认用同一 Core Suite 的固定
+ScriptedModel 响应分别运行 `search` 与 `repo-map`：
+
+```powershell
+.\.venv\Scripts\python.exe benchmarks\benchmark_v2.py --mode scripted --suite core --repeat 1
+```
+
+也可以指定单 Case、重复次数、执行后端和产物根目录：
+
+```powershell
+.\.venv\Scripts\python.exe benchmarks\benchmark_v2.py `
+  --case multi_file_call_chain --mode scripted --repeat 2
+```
+
+每次策略调用拥有独立 Runner output-root，编排器只读取唯一 `result.json`，生成
+`report.json` 与 `report.md`。报告同时保留 Runner 非零、结果缺失或 JSON 损坏的
+错误，不会把失败静默算成成功。
+
+指标定义：
+
+- `first_correct_file_step`：Trace 中首次成功的 `search_code`、`read_file` 或
+  `apply_patch` 明确命中 Case manifest 的 `correct_paths`（旧 Case 未声明时兼容
+  使用 `allowed_changed_paths`）的 Agent step；不读取模型总结文本。
+- `invalid_read_count`：失败的 `read_file` 次数，包括不存在文件、越界路径和其他
+  失败读取。
+- `patch_size_bytes`：fixture 与最终 workspace 对发生变化文件计算的 unified diff
+  UTF-8 字节数，包含 diff 头；不是 token，也不是模型输出长度。
+- `files_changed_count`：最终 workspace 快照中发生变化的文件数，Runner 已排除
+  `__pycache__`、`.pyc` 和 `.pyo`。
+
+旧的 `result.json` 没有这些字段时，v2 使用零/空值和已有 `changed_paths` 做保守
+兼容，并在报告中保留缺失语义；不凭空宣称旧 Trace 曾定位过正确文件。
+

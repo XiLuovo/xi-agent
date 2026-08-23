@@ -15,6 +15,11 @@ import time
 from typing import Any
 from uuid import uuid4
 
+try:
+    from .metrics import derive_benchmark_metrics, read_result_metrics
+except ImportError:  # Direct ``python benchmarks/run.py`` execution.
+    from metrics import derive_benchmark_metrics, read_result_metrics
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 BENCHMARKS_ROOT = Path(__file__).resolve().parent
@@ -167,7 +172,14 @@ def _run_case(
     task = str(manifest["task"]).replace("{{TEST_COMMAND}}", agent_test_command)
     protected_paths = _manifest_path_list(manifest, "protected_paths") or []
     allowed_changed_paths = _manifest_path_list(manifest, "allowed_changed_paths")
-    for relative in [*protected_paths, *(allowed_changed_paths or [])]:
+    correct_paths = _manifest_path_list(manifest, "correct_paths")
+    if correct_paths is None:
+        correct_paths = list(allowed_changed_paths or [])
+    for relative in [
+        *protected_paths,
+        *(allowed_changed_paths or []),
+        *correct_paths,
+    ]:
         _resolve_under(workspace, relative, "manifest path")
     environment = _subprocess_environment()
     case_started_at = time.monotonic()
@@ -262,6 +274,20 @@ def _run_case(
     )
     allowed_paths_respected = allowed_changed_paths is None or not unexpected_paths
     trace_summary = _summarize_trace(trace_path)
+    localization_metrics = derive_benchmark_metrics(
+        trace_path=trace_path,
+        fixture_root=case_dir / "fixture",
+        workspace=workspace,
+        changed_paths=changed_paths,
+        correct_paths=correct_paths,
+    )
+    localization = localization_metrics.to_dict()
+    trace_summary.update(
+        {
+            "first_correct_file_step": localization_metrics.first_correct_file_step,
+            "invalid_read_count": localization_metrics.invalid_read_count,
+        }
+    )
     selected_docker_image = (
         trace_summary.get("docker_image") or requested_docker_image
         if executor == "docker"
@@ -315,6 +341,11 @@ def _run_case(
         "docker_command_count": trace_summary.get("docker_command_count", 0),
         "docker_failure_count": trace_summary.get("docker_failure_count", 0),
         "fallback_count": trace_summary.get("fallback_count", 0),
+        "first_correct_file_step": localization_metrics.first_correct_file_step,
+        "invalid_read_count": localization_metrics.invalid_read_count,
+        "patch_size_bytes": localization_metrics.patch_size_bytes,
+        "files_changed_count": localization_metrics.files_changed_count,
+        "localization_metrics": localization,
         "passed": passed,
         "duration_seconds": duration_seconds,
         "criteria": criteria,
@@ -346,6 +377,8 @@ def _run_case(
             "allowed_paths": allowed_changed_paths,
             "changed_paths": changed_paths,
             "unexpected_paths": unexpected_paths,
+            "patch_size_bytes": localization_metrics.patch_size_bytes,
+            "files_changed_count": localization_metrics.files_changed_count,
             "ignored": ["**/__pycache__/**", "*.pyc", "*.pyo"],
         },
         "artifacts": {
@@ -440,6 +473,10 @@ def _run_suite(
     docker_command_count = 0
     docker_failure_count = 0
     fallback_count = 0
+    first_correct_file_steps: list[int] = []
+    invalid_read_count = 0
+    patch_size_bytes = 0
+    files_changed_count = 0
     selected_docker_images: set[str] = set()
     for item in summaries:
         tool_calls.update(item["tool_calls"])
@@ -472,6 +509,12 @@ def _run_suite(
         docker_command_count += _nonnegative_int(item.get("docker_command_count"))
         docker_failure_count += _nonnegative_int(item.get("docker_failure_count"))
         fallback_count += _nonnegative_int(item.get("fallback_count"))
+        first_step = item.get("first_correct_file_step")
+        if isinstance(first_step, int) and not isinstance(first_step, bool) and first_step >= 0:
+            first_correct_file_steps.append(first_step)
+        invalid_read_count += _nonnegative_int(item.get("invalid_read_count"))
+        patch_size_bytes += _nonnegative_int(item.get("patch_size_bytes"))
+        files_changed_count += _nonnegative_int(item.get("files_changed_count"))
         selected_image = item.get("docker_image")
         if isinstance(selected_image, str) and selected_image:
             selected_docker_images.add(selected_image)
@@ -510,6 +553,28 @@ def _run_suite(
         "docker_command_count": docker_command_count,
         "docker_failure_count": docker_failure_count,
         "fallback_count": fallback_count,
+        "first_correct_file_steps": first_correct_file_steps,
+        "first_correct_file_step_mean": (
+            round(sum(first_correct_file_steps) / len(first_correct_file_steps), 4)
+            if first_correct_file_steps
+            else None
+        ),
+        "located_correct_file_cases": len(first_correct_file_steps),
+        "invalid_read_count": invalid_read_count,
+        "patch_size_bytes": patch_size_bytes,
+        "files_changed_count": files_changed_count,
+        "localization_metrics": {
+            "first_correct_file_steps": first_correct_file_steps,
+            "first_correct_file_step_mean": (
+                round(sum(first_correct_file_steps) / len(first_correct_file_steps), 4)
+                if first_correct_file_steps
+                else None
+            ),
+            "located_correct_file_cases": len(first_correct_file_steps),
+            "invalid_read_count": invalid_read_count,
+            "patch_size_bytes": patch_size_bytes,
+            "files_changed_count": files_changed_count,
+        },
         "execution_locations": {
             "agent_commands": "docker-container" if executor == "docker" else "host",
             "baseline": "host",
@@ -863,6 +928,8 @@ def _summarize_trace(path: Path) -> dict[str, Any]:
         "docker_command_count": docker_command_count,
         "docker_failure_count": docker_failure_count,
         "fallback_count": fallback_count,
+        "first_correct_file_step": None,
+        "invalid_read_count": 0,
         "context_budget_chars": context_budget_chars,
         "context_compactions": context_compactions,
         "compaction_before_characters": compaction_before_characters,
@@ -898,6 +965,8 @@ def _empty_trace_summary() -> dict[str, Any]:
         "docker_command_count": 0,
         "docker_failure_count": 0,
         "fallback_count": 0,
+        "first_correct_file_step": None,
+        "invalid_read_count": 0,
         "context_budget_chars": None,
         "context_compactions": 0,
         "compaction_before_characters": 0,
@@ -1014,6 +1083,17 @@ def _runner_failure_result(
         "docker_command_count": 0,
         "docker_failure_count": 0,
         "fallback_count": 0,
+        "first_correct_file_step": None,
+        "invalid_read_count": 0,
+        "patch_size_bytes": 0,
+        "files_changed_count": 0,
+        "localization_metrics": {
+            "first_correct_file_step": None,
+            "invalid_read_count": 0,
+            "patch_size_bytes": 0,
+            "files_changed_count": 0,
+            "correct_paths": [],
+        },
         "passed": False,
         "duration_seconds": duration_seconds,
         "criteria": criteria,
@@ -1039,6 +1119,8 @@ def _runner_failure_result(
             "allowed_paths": None,
             "changed_paths": [],
             "unexpected_paths": [],
+            "patch_size_bytes": 0,
+            "files_changed_count": 0,
             "ignored": ["**/__pycache__/**", "*.pyc", "*.pyo"],
         },
         "artifacts": {
@@ -1056,6 +1138,7 @@ def _suite_case_summary(case_name: str, result: dict[str, Any]) -> dict[str, Any
     trace = result.get("trace", {})
     workspace_changes = result.get("workspace_changes", {})
     criteria = result.get("criteria", {})
+    localization = read_result_metrics(result)
     return {
         "case_name": case_name,
         "benchmark_id": result.get("benchmark_id", case_name),
@@ -1094,6 +1177,11 @@ def _suite_case_summary(case_name: str, result: dict[str, Any]) -> dict[str, Any
         "docker_command_count": trace.get("docker_command_count", 0),
         "docker_failure_count": trace.get("docker_failure_count", 0),
         "fallback_count": trace.get("fallback_count", 0),
+        "first_correct_file_step": localization.first_correct_file_step,
+        "invalid_read_count": localization.invalid_read_count,
+        "patch_size_bytes": localization.patch_size_bytes,
+        "files_changed_count": localization.files_changed_count,
+        "localization_metrics": localization.to_dict(),
         "execution": dict(result.get("execution", {})),
         "files_changed": list(
             workspace_changes.get("changed_paths") or trace.get("files_changed", [])
@@ -1135,6 +1223,13 @@ def _print_case_summary(result: dict[str, Any]) -> None:
     )
     print(f"  模型用量: {trace.get('usage', {})}")
     print(f"  完成契约拒绝次数: {trace.get('completion', {}).get('rejections', 0)}")
+    print(
+        "  定位/探索指标: "
+        f"first_correct_file_step={result.get('first_correct_file_step')} "
+        f"invalid_reads={result.get('invalid_read_count', 0)} "
+        f"patch_bytes={result.get('patch_size_bytes', 0)} "
+        f"files_changed={result.get('files_changed_count', 0)}"
+    )
     print(f"  改动文件: {changes.get('changed_paths', [])}")
     if result["failure_reasons"]:
         print(f"  失败原因: {'; '.join(result['failure_reasons'])}")
@@ -1185,6 +1280,13 @@ def _print_suite_summary(result: dict[str, Any]) -> None:
     )
     print(f"  汇总完成契约拒绝次数: {result.get('completion_rejections', 0)}")
     print(f"  汇总模型用量: {result.get('usage', {})}")
+    print(
+        "  汇总定位/补丁: "
+        f"首次正确文件平均步骤={result.get('first_correct_file_step_mean')}，"
+        f"无效读取={result.get('invalid_read_count', 0)}，"
+        f"补丁={result.get('patch_size_bytes', 0)} bytes，"
+        f"改动文件={result.get('files_changed_count', 0)}"
+    )
     print(f"  总耗时: {result['total_duration_seconds']:.3f}s")
     print(f"  Suite 产物: {result['artifacts']['run_directory']}")
 

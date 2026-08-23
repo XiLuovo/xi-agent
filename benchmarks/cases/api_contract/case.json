@@ -12,6 +12,9 @@
   "allowed_changed_paths": [
     "profile_service.py"
   ],
+  "correct_paths": [
+    "profile_service.py"
+  ],
   "max_steps": 12,
   "max_duration_seconds": 120
 }

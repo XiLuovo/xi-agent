@@ -10,6 +10,9 @@
   "allowed_changed_paths": [
     "order_total.py"
   ],
+  "correct_paths": [
+    "order_total.py"
+  ],
   "max_steps": 12,
   "max_duration_seconds": 120
 }
