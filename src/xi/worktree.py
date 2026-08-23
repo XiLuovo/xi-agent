@@ -60,6 +60,7 @@ class WorktreeManager:
         *,
         root: str | Path | None = None,
         keep: bool = False,
+        revision: str | None = None,
         git_binary: str = "git",
     ) -> None:
         self.source_repo = Path(source_repo).expanduser().resolve()
@@ -69,6 +70,7 @@ class WorktreeManager:
             else self.source_repo.parent / ".xi-worktrees"
         )
         self.keep = bool(keep)
+        self.revision = str(revision).strip() if revision is not None else None
         self.git_binary = str(git_binary).strip() or "git"
         self.record: WorktreeRecord | None = None
 
@@ -76,7 +78,13 @@ class WorktreeManager:
         if self.record is not None:
             raise WorktreeError("一个 WorktreeManager 只能创建一个 worktree")
         repo = self._repo_root()
-        base_revision = self._git(repo, "rev-parse", "HEAD").strip()
+        requested_revision = self.revision or "HEAD"
+        base_revision = self._git(
+            repo,
+            "rev-parse",
+            "--verify",
+            f"{requested_revision}^{{commit}}",
+        ).strip()
         if not base_revision:
             raise WorktreeError("源仓库没有可用 HEAD")
         self.root.mkdir(parents=True, exist_ok=True)

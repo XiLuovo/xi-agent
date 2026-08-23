@@ -284,3 +284,61 @@ ScriptedModel 响应分别运行 `search` 与 `repo-map`：
 旧的 `result.json` 没有这些字段时，v2 使用零/空值和已有 `changed_paths` 做保守
 兼容，并在报告中保留缺失语义；不凭空宣称旧 Trace 曾定位过正确文件。
 
+## SWE-bench Lite Adapter v1
+
+SWE-bench Adapter 是外部任务适配层，不是新的 Agent loop。它读取标准 SWE-bench
+风格 JSONL，在用户已经准备好的本地 checkout 上按 `base_commit` 创建独立 detached
+worktree，复用 Xi CLI、ScriptedModel/真实模型入口和现有 local/Docker Executor，最后
+导出官方 evaluator 可消费的 predictions JSONL。它**不会隐式 clone、下载数据集或把
+第三方数据复制进仓库**。
+
+离线 scripted 用法：
+
+```powershell
+.\.venv\Scripts\python.exe benchmarks\swebench_adapter.py `
+  --instances .xi\swebench\instances.jsonl `
+  --repo-root D:\checkouts\swebench `
+  --mode scripted `
+  --script .xi\swebench\script.json `
+  --output-root .xi\swebench-runs
+```
+
+实例至少需要 `instance_id`、`repo`、`base_commit`、`problem_statement`；
+`FAIL_TO_PASS`、`PASS_TO_PASS` 和其他版本/元数据会保留到报告。`repo` 默认解析为
+`repo-root/<repo>`；如果 checkout 不在该根目录，可用 `--repo-map mapping.json`
+提供显式 `repo slug -> 本地路径` 映射。缺少映射、revision 无效或仓库不是 Git 仓库
+都会明确失败，不会联网补齐。
+
+输出目录包含：
+
+```text
+.xi/swebench-runs/<experiment-id>/
+├── instances/<instance-id>/trace.jsonl
+├── instances/<instance-id>/worktrees/       # 默认结束后回收
+├── predictions.jsonl                         # 仅官方核心字段
+├── report.json
+└── report.md
+```
+
+每行 prediction 至少为：
+
+```json
+{"instance_id":"...","model_name_or_path":"...","model_patch":"diff --git ..."}
+```
+
+报告逐实例记录 attempted、Agent 状态、patch 字节数/是否为空、Trace、worktree
+生命周期、错误和 `infra_failure`、`agent_failure`、`empty_patch` 分类。官方 evaluator
+本轮不自动安装或运行，报告固定写 `evaluation_status=not_run`；官方评分示例需在外部
+按锁定的 SWE-bench revision、镜像和仓库许可证要求执行。Lite 是较小外部子集，Verified
+是人工核验的另一数据切片，两者不能用本地 probe 或 Core Suite 结果替代。
+
+官方 harness 调用示意（先锁定 SWE-bench revision，并以该版本 `--help` 为准；Adapter
+不会自动执行）：
+
+```powershell
+python -m swebench.harness.run_evaluation `
+  --predictions_path .xi\swebench-runs\<experiment-id>\predictions.jsonl `
+  --swebench_tasks swebench-lite `
+  --log_dir .xi\swebench-evaluation `
+  --testbed .xi\swebench-testbed
+```

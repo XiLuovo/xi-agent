@@ -193,6 +193,23 @@ Benchmark v2 进一步记录定位效率与探索成本。它在同一 Core Suit
 估算，也不代表 Agent 泛化能力。方法、字段定义和验证后的实际结果见
 [Benchmark v2 实验记录](docs/experiments/benchmark-v2.md)。
 
+SWE-bench Lite 外部适配层只接受用户已准备好的本地 checkout 和标准 JSONL 实例，按
+`base_commit` 创建 detached Worktree，复用现有 Xi CLI/Runtime，导出官方 evaluator
+可消费的 `predictions.jsonl`。它不下载或复制第三方数据、不隐式 clone，也不在本轮
+伪造官方测试评分：
+
+```powershell
+.\.venv\Scripts\python.exe benchmarks\swebench_adapter.py `
+  --instances .xi\swebench\instances.jsonl `
+  --repo-root D:\checkouts\swebench `
+  --mode scripted --script .xi\swebench\script.json
+```
+
+报告会保留每个实例的 Agent/patch/worktree/Trace 状态和失败类别，并明确
+`evaluation_status=not_run`。Lite 与 Verified 是不同数据切片；真实外部结果必须记录
+固定数据 revision、镜像、模型、官方 evaluator 版本和各仓库许可证，不能用 Core Suite
+或离线 probe 成绩替代。详见 [SWE-bench Lite Adapter](docs/experiments/swebench-lite-adapter.md)。
+
 ## 安全边界
 
 Xi 将“是否允许工具调用”的 Policy 与“如何执行操作”的 Executor 分开。默认
