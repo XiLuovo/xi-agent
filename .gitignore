@@ -18,6 +18,9 @@ htmlcov/
 .xi/
 .codex/
 
+# SWE-bench 评测运行产物
+logs/
+
 # Python 构建产物
 *.egg-info/
 build/
