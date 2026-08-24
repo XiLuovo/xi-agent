@@ -20,6 +20,12 @@ try:
 except ImportError:  # Direct ``python benchmarks/run.py`` execution.
     from metrics import derive_benchmark_metrics, read_result_metrics
 
+try:
+    from ..src.xi.process_tree import run_with_tree_cleanup
+except ImportError:  # Direct ``python benchmarks/run.py`` execution.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from xi.process_tree import run_with_tree_cleanup
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 BENCHMARKS_ROOT = Path(__file__).resolve().parent
@@ -238,27 +244,19 @@ def _run_case(
         command.extend(["--script", str(script_path)])
 
     agent_started_at = time.monotonic()
-    try:
-        completed_agent = subprocess.run(
-            command,
-            cwd=PROJECT_ROOT,
-            env=environment,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=float(manifest.get("max_duration_seconds", 120)) + 30,
-            check=False,
-        )
-        agent_exit_code = completed_agent.returncode
-        agent_stdout = completed_agent.stdout.strip()
-        agent_stderr = completed_agent.stderr.strip()
-        agent_timed_out = False
-    except subprocess.TimeoutExpired as exc:
-        agent_exit_code = 124
-        agent_stdout = _timeout_text(exc.stdout)
-        agent_stderr = _timeout_text(exc.stderr)
-        agent_timed_out = True
+    completed_agent, agent_timed_out = run_with_tree_cleanup(
+        command,
+        cwd=PROJECT_ROOT,
+        env=environment,
+        stdin=None,  # 保持原有"继承父进程 stdin"语义；本改动只加进程树超时终止
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=float(manifest.get("max_duration_seconds", 120)) + 30,
+    )
+    agent_exit_code = 124 if agent_timed_out else completed_agent.returncode
+    agent_stdout = _timeout_text(completed_agent.stdout)
+    agent_stderr = _timeout_text(completed_agent.stderr)
     agent_duration_seconds = round(time.monotonic() - agent_started_at, 3)
 
     verification = _run_verification(host_test_args, workspace, environment)
@@ -698,37 +696,24 @@ def _run_verification(
     environment: dict[str, str],
 ) -> dict[str, Any]:
     started_at = time.monotonic()
-    try:
-        completed = subprocess.run(
-            command,
-            cwd=workspace,
-            env=environment,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-            check=False,
-        )
-        return {
-            "exit_code": completed.returncode,
-            "timed_out": False,
-            "duration_seconds": round(time.monotonic() - started_at, 3),
-            "execution_location": "host",
-            "command": _format_command(command),
-            "stdout": completed.stdout.strip(),
-            "stderr": completed.stderr.strip(),
-        }
-    except subprocess.TimeoutExpired as exc:
-        return {
-            "exit_code": 124,
-            "timed_out": True,
-            "duration_seconds": round(time.monotonic() - started_at, 3),
-            "execution_location": "host",
-            "command": _format_command(command),
-            "stdout": _timeout_text(exc.stdout),
-            "stderr": _timeout_text(exc.stderr),
-        }
+    completed, timed_out = run_with_tree_cleanup(
+        command,
+        cwd=workspace,
+        env=environment,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+    )
+    return {
+        "exit_code": 124 if timed_out else completed.returncode,
+        "timed_out": timed_out,
+        "duration_seconds": round(time.monotonic() - started_at, 3),
+        "execution_location": "host",
+        "command": _format_command(command),
+        "stdout": _timeout_text(completed.stdout),
+        "stderr": _timeout_text(completed.stderr),
+    }
 
 
 def _hash_paths(workspace: Path, relative_paths: list[str]) -> dict[str, str]:

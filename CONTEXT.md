@@ -48,3 +48,29 @@ _避免使用_: delete、replay、rerun
 一次 Compaction 产生并持久化的完整模型语境快照。它是后续续接、故障恢复或分叉
 可以继承的历史点，同时保留其对应的原始 Event 谱系。
 _避免使用_: summary、terminal event、tool result
+
+**Verification（验证）**:
+对任务结果是否满足预先声明的可观察质量条件的判断。验证可以是命令、测试或其他
+明确类型的检查；它不是“模型说已经检查过”，而是带有结果和退出状态的证据。
+_避免使用_: completion、patch、assertion 表示验证本身
+
+**Verification Evidence（验证证据）**:
+一次实际验证尝试及其类型、范围、命令、结果和观察内容。失败的验证也是事实，必须
+进入后续决策和反馈，而不能被当作没有发生。
+_避免使用_: success 只表示任务完成
+
+**Patch Review（补丁审查）**:
+完成候选提交前，对有效文件改动、未跟踪文件、删除和明显临时产物进行的可观察审查。
+Patch Review 不自动删除文件；它可以拒绝完成并要求模型清理或解释改动。
+_避免使用_: cleanup 默认为删除行为
+
+**Completion Contract（完成契约）**:
+把任务要求、验证证据和补丁审查转换为完成决定的规则。普通任务可以允许未验证完成；
+严格任务要求在最后一次成功文件修改之后获得相关验证证据。
+_避免使用_: model final text 作为完成契约
+
+**Completion State（完成状态）**:
+完成契约产生的领域状态：`verified_complete` 表示要求的验证和审查通过，
+`unverified_complete` 表示诚实结束但没有足够验证，`rejected_continue` 表示回到同一
+Agent Loop，`blocked` 表示拒绝或重复失败预算耗尽。
+_避免使用_: success 单独表达所有完成语义

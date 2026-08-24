@@ -210,6 +210,40 @@ SWE-bench Lite 外部适配层只接受用户已准备好的本地 checkout 和�
 固定数据 revision、镜像、模型、官方 evaluator 版本和各仓库许可证，不能用 Core Suite
 或离线 probe 成绩替代。详见 [SWE-bench Lite Adapter](docs/experiments/swebench-lite-adapter.md)。
 
+正式外部评测前可使用 Pilot 固定少量实例并归档选择规则；它不会默认取整个 split，且
+只有导入严格校验的 evaluator summary 后才计算 `pilot_resolved_rate`：
+
+```powershell
+.\.venv\Scripts\python.exe benchmarks\swebench_pilot.py `
+  --instances <instances.jsonl> --repo-root <checkout-root> --limit 5 `
+  --mode scripted --script <responses.json>
+```
+
+Pilot 结果不等同于官方 resolved rate；真实运行需用户先确认数据 revision、模型、prompt、
+预算、镜像和许可证边界。详见 [SWE-bench Lite Pilot](docs/experiments/swebench-lite-pilot.md)。
+
+## Verification-Driven Completion
+
+普通 `xi` / `xi -p` 仍默认允许自然语言完成。对需要质量门的任务，可以配置验证类型、
+命令、scope 和最终补丁审查：
+
+```powershell
+xi -p "修复并验证" `
+  --require-verification `
+  --verification-kind test `
+  --verification-command "python -m unittest -q test_example.py" `
+  --patch-review
+```
+
+严格契约要求最后一次成功文件修改之后出现相关验证证据，并检查有效改动、未跟踪文件、
+删除和明显临时产物。验证失败会回到同一 Agent Loop；重复失败或完成拒绝预算耗尽时
+标记 `blocked`，不会偷偷扩大步数/时长。没有可见验证命令时，只有显式
+`--allow-unverified-complete` 才能以 `unverified_complete` 结束；这不等同于验证通过。
+事件和报告会记录 `verified_complete`、`unverified_complete`、`rejected_continue`、
+`blocked`、验证尝试及补丁审查结果。SWE-bench Adapter 默认启用文件修改门和补丁审查，
+并从实例元数据读取可选验证命令，不针对具体仓库硬编码。详见
+[Verification-Driven Completion v1](docs/experiments/verification-driven-completion.md)。
+
 ## 安全边界
 
 Xi 将“是否允许工具调用”的 Policy 与“如何执行操作”的 Executor 分开。默认

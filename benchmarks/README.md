@@ -342,3 +342,52 @@ python -m swebench.harness.run_evaluation `
   --log_dir .xi\swebench-evaluation `
   --testbed .xi\swebench-testbed
 ```
+
+## SWE-bench Lite Pilot v1
+
+Pilot 是正式外部评测前的固定选择与结果归档层，复用 `swebench_adapter.py`，不复制
+Agent loop、Worktree 或 patch 提取。它要求显式 `--instance-id`、`--selection-manifest`
+或 `--limit`，并生成 `selection.json`、`predictions.jsonl`、`pilot-report.json` 和
+`pilot-report.md`：
+
+```powershell
+.\.venv\Scripts\python.exe benchmarks\swebench_pilot.py `
+  --instances <instances.jsonl> --repo-root <checkout-root> `
+  --limit 5 --data-revision <revision> --data-date 2026-08-23 `
+  --mode scripted --script <responses.json>
+```
+
+报告区分 attempted、Agent 完成、非空 patch、infra/agent/empty-patch，并在未运行官方
+评分时固定 `evaluation_status=not_run`、`pilot_resolved_rate=null`。外部 evaluator
+结果必须先转换为 normalized summary（`schema_version=1`、`evaluated`、`resolved`、
+`patch_apply_failures`、`test_failures`、`infra_failures`，计数完整覆盖 evaluated），
+再通过 `--evaluation-summary` 导入；只有成功导入后才计算 `resolved/evaluated`。
+Pilot 不下载数据、不自动安装 evaluator，也不预写真实成绩。Lite Pilot 与正式 Full/Lite
+split、Verified 的规模和实验目的不同，详见
+[SWE-bench Lite Pilot 实验记录](../docs/experiments/swebench-lite-pilot.md)。
+
+## Verification-Driven Completion v1
+
+SWE-bench Adapter 默认向 Xi CLI 传入 `--require-file-change`、`--require-tracked-change`
+（实例元数据 `require_tracked_change: false` 可覆盖关闭）、`--patch-review` 和
+`--allow-unverified-complete`。如果实例元数据显式提供 `verification_command`（或通用
+`test_command`/`test_cmd`），Adapter 会额外要求最后一次修改后该命令成功；没有可见
+命令时结果会诚实标记为 `unverified_complete`。这套机制不针对具体仓库或答案硬编码。
+
+严格机制也可在普通 CLI 任务中显式开启：
+
+```powershell
+xi -p "修复并验证" `
+  --require-verification `
+  --verification-kind test `
+  --verification-command "python -m unittest -q test_example.py" `
+  --patch-review
+```
+
+验证失败会反馈回同一 Agent Loop；重复失败或完成拒绝预算耗尽会标记 `blocked`。Trace
+记录 `verification_observed`、`patch_reviewed`、增强的 `completion_decided` 以及
+`completion_status`、`termination_reason`、`steps_used`、验证尝试和拒绝/重复失败计数。
+Adapter 导出前会再次审查最终 patch；未配置允许规则的未跟踪文件、格式异常或明显临时
+产物会进入 `patch_review_failure`，不会把脏 patch 写成成功结果。验证环境通过可替换
+适配器记录 requested image、实际 executor 和 `fallback=false`。Runtime 的无进展预算
+默认关闭，严格任务可启用以在重复失败时以 `stagnated` 提前结束。

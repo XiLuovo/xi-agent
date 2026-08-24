@@ -68,10 +68,16 @@ except ImportError:  # pragma: no cover - exercised only in dependency-free inst
     def _strip_markup(value: str) -> str:
         return re.sub(r"\[/?[A-Za-z][^\]]*\]", "", value)
 
-from .completion import EvidenceCompletionContract
+from .completion import (
+    EvidenceCompletionContract,
+    StrictCompletionContract,
+    VerificationSpec,
+    WorkspacePatchReviewer,
+)
 from .context import RepoMapContextBuilder, SearchContextBuilder
 from .events import Event, JsonlSessionStore
 from .executor import DockerExecutor, DryRunExecutor, RestrictedLocalExecutor
+from .executor import ToolResultVerificationExecutor
 from .models import OpenAICompatibleModel, ScriptedModel
 from .policy import DefaultPolicy
 from .replay import ReplayError, load_trace
@@ -177,10 +183,106 @@ def build_parser() -> argparse.ArgumentParser:
         help="完成前必须产生至少一次成功的文件修改；默认关闭",
     )
     parser.add_argument(
+        "--require-tracked-change",
+        action="store_true",
+        help=(
+            "完成前必须修改至少一个受版本控制（tracked）的源文件；"
+            "仅新增未跟踪文件不算完成；默认关闭，SWE-bench Adapter 默认启用"
+        ),
+    )
+    parser.add_argument(
         "--require-successful-command",
         action="append",
         default=[],
         help="完成前必须成功执行的精确命令；可重复使用，文件修改后需重新执行",
+    )
+    parser.add_argument(
+        "--require-verification",
+        action="store_true",
+        help="启用 Verification-Driven Completion；要求修改后相关验证成功",
+    )
+    parser.add_argument(
+        "--verification-kind",
+        default="command",
+        help="验证证据类型，例如 command、test 或 check",
+    )
+    parser.add_argument(
+        "--verification-command",
+        action="append",
+        default=[],
+        help="严格完成契约的验证命令；可重复使用",
+    )
+    parser.add_argument(
+        "--verification-scope",
+        action="append",
+        default=[],
+        help="验证相关的文件/目录 scope；可重复使用",
+    )
+    parser.add_argument(
+        "--patch-review",
+        action="store_true",
+        help="完成前审查工作区补丁、未跟踪文件和疑似临时文件",
+    )
+    parser.add_argument(
+        "--patch-review-exclude",
+        action="append",
+        default=[],
+        help="补丁审查排除 glob；可重复使用，不会删除文件",
+    )
+    parser.add_argument(
+        "--patch-review-exclude-dir",
+        action="append",
+        default=[],
+        help="补丁审查排除目录名；可重复使用，不会删除目录",
+    )
+    parser.add_argument(
+        "--patch-review-allow-untracked",
+        action="append",
+        default=[],
+        help="允许保留的未跟踪文件 glob；未配置的未跟踪文件会拒绝完成",
+    )
+    parser.add_argument(
+        "--patch-review-suspicious",
+        action="append",
+        default=[],
+        help="显式疑似临时文件 glob；可重复使用",
+    )
+    parser.add_argument(
+        "--allow-unverified-complete",
+        action="store_true",
+        help="没有可见验证命令时允许以 unverified_complete 结束",
+    )
+    parser.add_argument(
+        "--completion-rejection-budget",
+        type=int,
+        default=3,
+        help="完成拒绝上限；达到后标记 blocked",
+    )
+    parser.add_argument(
+        "--repeated-failure-budget",
+        type=int,
+        default=2,
+        help="相同验证失败重复次数上限",
+    )
+    parser.add_argument(
+        "--no-progress-step-budget",
+        type=int,
+        help="连续无有效新观察的工具调用上限；默认关闭",
+    )
+    parser.add_argument(
+        "--repeated-tool-failure-budget",
+        type=int,
+        help="相同失败工具调用重复上限；默认关闭",
+    )
+    parser.add_argument(
+        "--verification-executor",
+        default="tool-result",
+        choices=("tool-result",),
+        help="验证观察适配器；v1 默认复用当前 run_command 执行结果",
+    )
+    parser.add_argument(
+        "--verification-image",
+        help="验证环境请求镜像，仅记录/传递给验证适配器，不静默 fallback",
     )
     parser.add_argument("--auto-approve", action="store_true", help="自动批准未命中拒绝规则的命令")
     parser.add_argument("--dry-run", action="store_true", help="只记录修改和命令，不实际执行")
@@ -196,6 +298,30 @@ def main(argv: Sequence[str] | None = None) -> int:
     args.json = args.json or args.jsonl
     if args.context_budget_chars is not None and args.context_budget_chars <= 0:
         parser.error("--context-budget-chars 必须是正整数")
+    if args.completion_rejection_budget <= 0 or args.repeated_failure_budget <= 0:
+        parser.error("完成拒绝和重复失败预算必须是正整数")
+    for option, value in (
+        ("--no-progress-step-budget", args.no_progress_step_budget),
+        ("--repeated-tool-failure-budget", args.repeated_tool_failure_budget),
+    ):
+        if value is not None and value <= 0:
+            parser.error(f"{option} 必须是正整数")
+    if args.require_verification and not args.verification_command:
+        parser.error("--require-verification 必须至少提供一个 --verification-command")
+    if (
+        args.verification_scope
+        or args.patch_review_exclude
+        or args.patch_review_exclude_dir
+        or args.patch_review_allow_untracked
+        or args.patch_review_suspicious
+    ) and not (
+        args.require_verification
+        or args.patch_review
+        or args.allow_unverified_complete
+        or args.verification_command
+        or args.require_tracked_change
+    ):
+        parser.error("验证 scope/补丁排除规则需要启用严格完成契约")
     if args.dry_run and args.executor == "docker":
         parser.error("--dry-run 与 --executor docker 不能同时使用")
     if args.docker_image and args.executor != "docker":
@@ -283,6 +409,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.context_budget_chars is not None
             else (projection.context_budget_chars if projection is not None else None)
         )
+        completion_contract, patch_reviewer = _build_completion_contract(args, workspace)
+        verification_executor = ToolResultVerificationExecutor(
+            actual_executor=args.executor,
+            requested_image=args.verification_image,
+            fallback=False,
+            config={"adapter": args.verification_executor},
+        )
         runtime = AgentRuntime(
             model,
             workspace=workspace,
@@ -294,14 +427,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if context_strategy == "repo-map"
                 else SearchContextBuilder()
             ),
-            completion_contract=(
-                EvidenceCompletionContract(
-                    require_file_change=args.require_file_change,
-                    required_commands=args.require_successful_command,
-                )
-                if args.require_file_change or args.require_successful_command
-                else None
-            ),
+            completion_contract=completion_contract,
             max_steps=args.max_steps,
             max_duration_seconds=args.max_duration,
             interactive=prompt is None,
@@ -309,6 +435,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             approval_callback=_approval_prompt,
             context_budget_chars=context_budget_chars,
             workspace_metadata=(worktree_record.summary() if worktree_record else None),
+            patch_reviewer=patch_reviewer,
+            completion_rejection_budget=args.completion_rejection_budget,
+            repeated_failure_budget=args.repeated_failure_budget,
+            verification_executor=verification_executor,
+            no_progress_step_budget=args.no_progress_step_budget,
+            repeated_tool_failure_budget=args.repeated_tool_failure_budget,
         )
         if session_action == "resume" and projection is not None:
             runtime.restore_session(projection)
@@ -431,6 +563,63 @@ def _resolve_prompt(args: argparse.Namespace) -> str | None:
         suffix = " ".join(args.command_args).strip()
         return (args.command + (" " + suffix if suffix else "")).strip()
     return None
+
+
+def _build_completion_contract(
+    args: argparse.Namespace,
+    workspace: Path,
+):
+    strict_enabled = bool(
+        args.require_verification
+        or args.patch_review
+        or args.allow_unverified_complete
+        or args.verification_command
+        or args.verification_scope
+        or args.require_tracked_change
+    )
+    if strict_enabled:
+        commands = tuple(
+            dict.fromkeys(
+                [
+                    *args.verification_command,
+                    *args.require_successful_command,
+                ]
+            )
+        )
+        spec = VerificationSpec(
+            kind=args.verification_kind,
+            commands=commands,
+            scope=tuple(args.verification_scope),
+            required=bool(args.require_verification or commands),
+            allow_unverified=bool(args.allow_unverified_complete),
+        )
+        reviewer = WorkspacePatchReviewer(
+            workspace,
+            exclude_patterns=args.patch_review_exclude,
+            exclude_dirs=args.patch_review_exclude_dir,
+            suspicious_patterns=args.patch_review_suspicious,
+            allowed_untracked_patterns=args.patch_review_allow_untracked,
+        )
+        return (
+            StrictCompletionContract(
+                require_file_change=bool(args.require_file_change),
+                require_tracked_change=bool(args.require_tracked_change),
+                verification_spec=spec,
+                patch_review_required=True,
+                allow_unverified_complete=args.allow_unverified_complete,
+                repeated_failure_budget=args.repeated_failure_budget,
+            ),
+            reviewer,
+        )
+    if args.require_file_change or args.require_successful_command:
+        return (
+            EvidenceCompletionContract(
+                require_file_change=args.require_file_change,
+                required_commands=args.require_successful_command,
+            ),
+            None,
+        )
+    return None, None
 
 
 def _build_model(args: argparse.Namespace):

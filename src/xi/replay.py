@@ -516,18 +516,35 @@ def _event_line(event: Event, limit: int) -> str:
         detail = ", ".join(str(item) for item in missing) if isinstance(missing, list) else ""
         return (
             f"[completion_decided] status={accepted} "
+            f"completion={_as_text(payload.get('status')) or '-'} "
+            f"reason={_as_text(payload.get('termination_reason')) or '-'} "
             f"contract={_as_text(payload.get('contract')) or '<unknown>'}"
             + (f" missing={_clip(detail, limit)}" if detail else "")
         )
     if event_type == "run_finished":
         return (
             f"[run_finished] status={'success' if payload.get('success', True) else 'failed'} "
+            f"completion={_as_text(payload.get('completion_status')) or '-'} "
+            f"reason={_as_text(payload.get('termination_reason')) or '-'} "
             f"steps={_as_text(payload.get('steps')) or '?'}"
         )
     if event_type == "run_failed":
         return (
             f"[run_failed] steps={_as_text(payload.get('steps')) or '?'} "
+            f"completion={_as_text(payload.get('completion_status')) or '-'} "
+            f"reason={_as_text(payload.get('termination_reason')) or '-'} "
             f"error={_clip(_as_text(payload.get('error')), limit)}"
+        )
+    if event_type == "verification_observed":
+        return (
+            f"[verification_observed] kind={_as_text(payload.get('kind')) or '-'} "
+            f"success={payload.get('success')} command={_clip(_as_text(payload.get('command')), limit)}"
+        )
+    if event_type == "patch_reviewed":
+        return (
+            f"[patch_reviewed] passed={payload.get('passed')} "
+            f"empty={payload.get('empty_patch')} "
+            f"changed={_as_text(payload.get('changed_files')) or '[]'}"
         )
     return f"[{event_type}]"
 

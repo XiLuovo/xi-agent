@@ -5,8 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import subprocess
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 from uuid import uuid4
 
 
@@ -22,9 +23,10 @@ class WorktreeRecord:
     cleanup_policy: str = "remove"
     state: str = "created"
     error: str | None = None
+    git_config: dict[str, str] | None = None
 
     def summary(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "workspace_mode": "worktree",
             "source_repo": str(self.source_repo),
             "worktree_path": str(self.worktree_path),
@@ -33,6 +35,9 @@ class WorktreeRecord:
             "state": self.state,
             "error": self.error,
         }
+        if self.git_config:
+            payload["git_config"] = dict(self.git_config)
+        return payload
 
 
 @dataclass(slots=True)
@@ -62,6 +67,8 @@ class WorktreeManager:
         keep: bool = False,
         revision: str | None = None,
         git_binary: str = "git",
+        local_git_config: Mapping[str, str] | None = None,
+        remove_retry_delay_seconds: float = 1.5,
     ) -> None:
         self.source_repo = Path(source_repo).expanduser().resolve()
         self.root = (
@@ -72,6 +79,11 @@ class WorktreeManager:
         self.keep = bool(keep)
         self.revision = str(revision).strip() if revision is not None else None
         self.git_binary = str(git_binary).strip() or "git"
+        self.local_git_config = dict(local_git_config or {})
+        try:
+            self.remove_retry_delay_seconds = max(float(remove_retry_delay_seconds), 0.0)
+        except (TypeError, ValueError):
+            self.remove_retry_delay_seconds = 1.5
         self.record: WorktreeRecord | None = None
 
     def create(self) -> WorktreeRecord:
@@ -94,19 +106,36 @@ class WorktreeManager:
         self._ensure_under_root(path)
         if path.exists():
             raise WorktreeError(f"worktree 目标路径已存在: {path}")
+        # 显式配置必须随 worktree add 的 checkout 一起生效（-c 作用于本次调用），
+        # 事后再设 local 配置无法改写已经 checkout 出来的磁盘字节。
+        config_args: list[str] = []
+        for key, value in self.local_git_config.items():
+            config_args.extend(["-c", f"{key}={value}"])
         try:
-            self._git(repo, "worktree", "add", "--detach", str(path), base_revision)
+            self._git(repo, *config_args, "worktree", "add", "--detach", str(path), base_revision)
         except WorktreeError:
             if path.exists() and self._is_under_root(path):
                 self._git_best_effort(repo, "worktree", "remove", "--force", str(path))
             raise
+        self._apply_local_git_config(path)
         self.record = WorktreeRecord(
             source_repo=repo,
             worktree_path=path,
             base_revision=base_revision,
             cleanup_policy="keep" if self.keep else "remove",
+            git_config=dict(self.local_git_config) or None,
         )
         return self.record
+
+    def _apply_local_git_config(self, worktree_path: Path) -> None:
+        """把显式配置的键值持久化到 worktree 本地 git 配置（不改源仓库/全局）。
+
+        持久化是为了 worktree 生命周期内后续的 git 操作（Agent 自身、
+        Adapter 的 diff/status）继续按同一字节语义工作。
+        """
+
+        for key, value in self.local_git_config.items():
+            self._git(worktree_path, "config", "--local", str(key), str(value))
 
     def summary(self) -> dict[str, Any]:
         if self.record is None:
@@ -128,28 +157,49 @@ class WorktreeManager:
         if not record.worktree_path.exists():
             record.state = "removed"
             return WorktreeCleanup(removed=True, retained=False, state=record.state)
-        try:
-            self._git(
-                record.source_repo,
-                "worktree",
-                "remove",
-                "--force",
-                str(record.worktree_path),
-            )
-        except WorktreeError as exc:
-            if not record.worktree_path.exists():
-                record.state = "removed"
-                return WorktreeCleanup(removed=True, retained=False, state=record.state)
-            record.state = "cleanup_failed"
-            record.error = str(exc)
-            return WorktreeCleanup(
-                removed=False,
-                retained=False,
-                state=record.state,
-                error=str(exc),
-            )
-        record.state = "removed"
-        return WorktreeCleanup(removed=True, retained=False, state=record.state)
+        last_error: WorktreeError | None = None
+        # 最多两次尝试（首次 + 一次带延迟的重试，不无限重试）。命令超时被
+        # 终止后，进程树释放目录句柄可能有延迟，立即重试仍会 Permission
+        # denied，因此重试前先等待并 prune 一次。
+        for attempt in (1, 2):
+            try:
+                self._remove_worktree_once(record)
+            except WorktreeError as exc:
+                last_error = exc
+                if not record.worktree_path.exists():
+                    # git 报错但目录其实已被删除。
+                    record.state = "removed"
+                    return WorktreeCleanup(removed=True, retained=False, state=record.state)
+                if attempt == 1 and self.remove_retry_delay_seconds > 0:
+                    time.sleep(self.remove_retry_delay_seconds)
+                    self._git_best_effort(record.source_repo, "worktree", "prune")
+                continue
+            # 成功
+            record.state = "removed"
+            return WorktreeCleanup(removed=True, retained=False, state=record.state)
+        # 两次都失败：保持现有 cleanup_failed 语义，不吞掉错误。
+        record.state = "cleanup_failed"
+        suffix = (
+            f"（已等待 {self.remove_retry_delay_seconds:g}s 重试一次仍失败）"
+            if self.remove_retry_delay_seconds > 0
+            else "（重试一次仍失败）"
+        )
+        record.error = f"{last_error}{suffix}"
+        return WorktreeCleanup(
+            removed=False,
+            retained=False,
+            state=record.state,
+            error=record.error,
+        )
+
+    def _remove_worktree_once(self, record: WorktreeRecord) -> None:
+        self._git(
+            record.source_repo,
+            "worktree",
+            "remove",
+            "--force",
+            str(record.worktree_path),
+        )
 
     def _repo_root(self) -> Path:
         if not self.source_repo.exists() or not self.source_repo.is_dir():

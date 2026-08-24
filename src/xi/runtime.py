@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass, field
+import hashlib
 import json
 from pathlib import Path
 import time
@@ -12,8 +13,12 @@ from uuid import uuid4
 
 from .completion import (
     CompletionContract,
+    CompletionDecision,
+    PatchReviewEvidence,
+    VerificationEvidence,
     PermissiveCompletionContract,
     ToolExecutionEvidence,
+    VerificationSpec,
     evidence_from_executions,
 )
 from .compaction import (
@@ -23,7 +28,11 @@ from .compaction import (
 )
 from .context import ContextBuilder, SearchContextBuilder
 from .events import Event, JsonlSessionStore, SessionStore
-from .executor import RestrictedLocalExecutor
+from .executor import (
+    RestrictedLocalExecutor,
+    ToolResultVerificationExecutor,
+    VerificationExecutor,
+)
 from .models import Model, ModelResponse, ToolCall
 from .policy import Decision, DefaultPolicy, Policy, PolicyContext, PolicyDecision
 from .session import SessionProjection
@@ -40,6 +49,15 @@ class RunResult:
     trace_events: list[Event] = field(default_factory=list)
     error: str | None = None
     session_id: str = ""
+    completion_status: str = "unverified_complete"
+    termination_reason: str = "completed"
+    steps_used: int = 0
+    completion_rejections: int = 0
+    verification_attempts: int = 0
+    repeated_failure_count: int = 0
+    no_progress_steps: int = 0
+    repeated_tool_failure_count: int = 0
+    patch_review: PatchReviewEvidence | None = None
 
 
 class AgentRuntime:
@@ -71,6 +89,12 @@ class AgentRuntime:
         context_budget_chars: int | None = None,
         compactor: ContextCompactor | None = None,
         workspace_metadata: Mapping[str, Any] | None = None,
+        patch_reviewer: Any | None = None,
+        completion_rejection_budget: int = 3,
+        repeated_failure_budget: int = 2,
+        verification_executor: VerificationExecutor | None = None,
+        no_progress_step_budget: int | None = None,
+        repeated_tool_failure_budget: int | None = None,
     ) -> None:
         self.model = model
         self.workspace = Path(workspace).expanduser().resolve()
@@ -115,6 +139,39 @@ class AgentRuntime:
             self.context_budget_chars = None
         self.compactor = compactor if compactor is not None else DeterministicCompactor()
         self.workspace_metadata = _json_safe(dict(workspace_metadata or {}))
+        if isinstance(completion_rejection_budget, bool) or int(completion_rejection_budget) < 1:
+            raise ValueError("completion_rejection_budget 必须是正整数")
+        if isinstance(repeated_failure_budget, bool) or int(repeated_failure_budget) < 1:
+            raise ValueError("repeated_failure_budget 必须是正整数")
+        self.completion_rejection_budget = int(completion_rejection_budget)
+        self.repeated_failure_budget = int(repeated_failure_budget)
+        if no_progress_step_budget is not None and (
+            isinstance(no_progress_step_budget, bool) or int(no_progress_step_budget) < 1
+        ):
+            raise ValueError("no_progress_step_budget 必须是正整数或 None")
+        if repeated_tool_failure_budget is not None and (
+            isinstance(repeated_tool_failure_budget, bool)
+            or int(repeated_tool_failure_budget) < 1
+        ):
+            raise ValueError("repeated_tool_failure_budget 必须是正整数或 None")
+        self.no_progress_step_budget = (
+            int(no_progress_step_budget) if no_progress_step_budget is not None else None
+        )
+        self.repeated_tool_failure_budget = (
+            int(repeated_tool_failure_budget)
+            if repeated_tool_failure_budget is not None
+            else None
+        )
+        self.verification_executor = verification_executor or ToolResultVerificationExecutor(
+            actual_executor=_executor_name(self.executor),
+            requested_image=getattr(self.executor, "image", None),
+            fallback=False,
+        )
+        self.patch_reviewer = (
+            patch_reviewer
+            if patch_reviewer is not None
+            else None
+        )
         self._worktree_created_emitted = False
         self._conversation: list[dict[str, Any]] = []
         self._session_id = session_id or uuid4().hex
@@ -284,6 +341,14 @@ class AgentRuntime:
                 is_session_run and self._conversation and not is_fork_run
             ),
         }
+        started_payload.update(_completion_contract_metadata(self.completion_contract))
+        started_payload["verification_environment"] = _verification_executor_metadata(
+            self.verification_executor
+        )
+        if self.no_progress_step_budget is not None:
+            started_payload["no_progress_step_budget"] = self.no_progress_step_budget
+        if self.repeated_tool_failure_budget is not None:
+            started_payload["repeated_tool_failure_budget"] = self.repeated_tool_failure_budget
         if self.workspace_metadata:
             started_payload.update(self.workspace_metadata)
         if forked_from is not None:
@@ -332,6 +397,16 @@ class AgentRuntime:
             final_text = ""
             total_usage: dict[str, Any] = {}
             execution_evidence: list[ToolExecutionEvidence] = []
+            verification_evidence: list[VerificationEvidence] = []
+            completion_rejections = 0
+            verification_repeat_count = 0
+            last_verification_failure_fingerprint: str | None = None
+            no_progress_steps = 0
+            repeated_tool_failure_count = 0
+            last_tool_failure_fingerprint: str | None = None
+            last_observation_fingerprint: str | None = None
+            patch_review: PatchReviewEvidence | None = None
+            verification_spec = _verification_spec(self.completion_contract)
             turn_parent_id = lifecycle_event.event_id if lifecycle_event else started.event_id
 
             for step in range(1, self.max_steps + 1):
@@ -440,22 +515,83 @@ class AgentRuntime:
                 messages.append(_assistant_message(response))
                 if not response.tool_calls:
                     final_text = response.text or "模型未返回文本。"
+                    patch_review = _run_patch_review(self.patch_reviewer)
+                    completion_parent_id = response_event.event_id
+                    if patch_review is not None:
+                        review_event = emit(
+                            "patch_reviewed",
+                            patch_review.to_dict(),
+                            parent_id=response_event.event_id,
+                        )
+                        completion_parent_id = review_event.event_id
                     completion = self.completion_contract.evaluate(
-                        evidence_from_executions(execution_evidence)
+                        evidence_from_executions(
+                            execution_evidence,
+                            verifications=verification_evidence,
+                            patch_review=patch_review,
+                            repeated_failure_count=verification_repeat_count,
+                        )
                     )
+                    if not completion.accepted:
+                        completion_rejections += 1
+                        if (
+                            completion.status != "blocked"
+                            and completion_rejections >= self.completion_rejection_budget
+                        ):
+                            completion = _blocked_decision(
+                                completion,
+                                reason="completion_rejection_budget_exhausted",
+                                repeated_failure_count=verification_repeat_count,
+                            )
                     completion_event = emit(
                         "completion_decided",
                         {
                             "step": step,
                             "contract": completion_contract_name,
                             "accepted": completion.accepted,
+                            "status": completion.status,
+                            "termination_reason": completion.termination_reason,
                             "reason": completion.reason,
                             "missing": list(completion.missing),
                             "feedback": completion.feedback,
+                            "completion_rejections": completion_rejections,
+                            "verification_attempts": completion.verification_attempts,
+                            "repeated_failure_count": completion.repeated_failure_count,
+                            "patch_review": (
+                                completion.patch_review.to_dict()
+                                if completion.patch_review is not None
+                                else None
+                            ),
+                            "no_progress_steps": no_progress_steps,
+                            "repeated_tool_failure_count": repeated_tool_failure_count,
                         },
-                        parent_id=response_event.event_id,
+                        parent_id=completion_parent_id,
                     )
                     if not completion.accepted:
+                        if completion.status == "blocked":
+                            blocked_messages = [
+                                *messages,
+                                {"role": "user", "content": completion.feedback},
+                            ]
+                            return self._failed(
+                                emit,
+                                run_events,
+                                run_id,
+                                task,
+                                step,
+                                completion.feedback or completion.reason,
+                                parent_id=completion_event.event_id,
+                                continue_session=is_session_run,
+                                messages=blocked_messages,
+                                completion_status="blocked",
+                                termination_reason=completion.termination_reason,
+                                completion_rejections=completion_rejections,
+                                verification_attempts=completion.verification_attempts,
+                                repeated_failure_count=verification_repeat_count,
+                                no_progress_steps=no_progress_steps,
+                                repeated_tool_failure_count=repeated_tool_failure_count,
+                                patch_review=patch_review,
+                            )
                         messages.append(
                             {
                                 "role": "user",
@@ -472,6 +608,19 @@ class AgentRuntime:
                             "text": _clip(final_text, self.max_observation_chars),
                             "duration_seconds": round(time.monotonic() - started_at, 3),
                             "completion_contract": completion_contract_name,
+                            "completion_status": completion.status,
+                            "termination_reason": completion.termination_reason,
+                            "steps_used": step,
+                            "completion_rejections": completion_rejections,
+                            "verification_attempts": completion.verification_attempts,
+                            "repeated_failure_count": verification_repeat_count,
+                            "no_progress_steps": no_progress_steps,
+                            "repeated_tool_failure_count": repeated_tool_failure_count,
+                            "patch_review": (
+                                completion.patch_review.to_dict()
+                                if completion.patch_review is not None
+                                else None
+                            ),
                         },
                         parent_id=completion_event.event_id,
                         usage=total_usage,
@@ -489,6 +638,15 @@ class AgentRuntime:
                         step,
                         run_events,
                         session_id=self._session_id,
+                        completion_status=completion.status,
+                        termination_reason=completion.termination_reason,
+                        steps_used=step,
+                        completion_rejections=completion_rejections,
+                        verification_attempts=completion.verification_attempts,
+                        repeated_failure_count=verification_repeat_count,
+                        no_progress_steps=no_progress_steps,
+                        repeated_tool_failure_count=repeated_tool_failure_count,
+                        patch_review=patch_review,
                     )
 
                 for call in response.tool_calls:
@@ -591,21 +749,120 @@ class AgentRuntime:
                                 turn_parent_id = changed_event.event_id
                     if decision.decision is Decision.DENY:
                         turn_parent_id = finished_tool.event_id
+                    execution_sequence = len(execution_evidence)
                     execution_evidence.append(
                         ToolExecutionEvidence(
                             tool=call.name,
                             arguments=dict(call.arguments),
                             success=result.success,
                             files_changed=tuple(result.files_changed),
+                            output=result.output,
+                            error=result.error,
+                            step=step,
+                            sequence=execution_sequence,
                         )
                     )
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": call.id,
-                            "content": _clip(result.as_message(), self.max_observation_chars),
-                        }
+                    command_text = str(call.arguments.get("command", "")).strip()
+                    if (
+                        call.name == "run_command"
+                        and verification_spec is not None
+                        and command_text in verification_spec.commands
+                    ):
+                        observed = self.verification_executor.observe(
+                            kind=verification_spec.kind,
+                            command=command_text,
+                            result=result,
+                            step=step,
+                            sequence=execution_sequence,
+                        )
+                        verification_evidence.append(observed)
+                        if not observed.success:
+                            fingerprint = observed.fingerprint()
+                            if fingerprint == last_verification_failure_fingerprint:
+                                verification_repeat_count += 1
+                            else:
+                                verification_repeat_count = 0
+                            last_verification_failure_fingerprint = fingerprint
+                        emit(
+                            "verification_observed",
+                            {
+                                "kind": observed.kind,
+                                "command": observed.command,
+                                "success": observed.success,
+                                "output": _clip(observed.output, self.max_observation_chars),
+                                "error": observed.error,
+                                "step": observed.step,
+                                "attempt": len(verification_evidence),
+                                "repeated_failure_count": verification_repeat_count,
+                                "metadata": dict(observed.metadata),
+                            },
+                            parent_id=finished_tool.event_id,
+                        )
+                    observation_fingerprint = _tool_observation_fingerprint(
+                        call,
+                        result,
                     )
+                    meaningful_progress = bool(result.success and result.files_changed)
+                    if not meaningful_progress and observation_fingerprint != last_observation_fingerprint:
+                        meaningful_progress = True
+                    no_progress_steps = 0 if meaningful_progress else no_progress_steps + 1
+                    last_observation_fingerprint = observation_fingerprint
+                    if not result.success:
+                        if observation_fingerprint == last_tool_failure_fingerprint:
+                            repeated_tool_failure_count += 1
+                        else:
+                            repeated_tool_failure_count = 0
+                        last_tool_failure_fingerprint = observation_fingerprint
+                    else:
+                        repeated_tool_failure_count = 0
+                        last_tool_failure_fingerprint = None
+                    progress_event = emit(
+                        "progress_observed",
+                        {
+                            "step": step,
+                            "tool": call.name,
+                            "tool_signature": _tool_signature(call),
+                            "result_fingerprint": hashlib.sha256(
+                                observation_fingerprint.encode("utf-8")
+                            ).hexdigest(),
+                            "meaningful_progress": meaningful_progress,
+                            "no_progress_steps": no_progress_steps,
+                            "repeated_tool_failure_count": repeated_tool_failure_count,
+                        },
+                        parent_id=finished_tool.event_id,
+                    )
+                    tool_message = {
+                        "role": "tool",
+                        "tool_call_id": call.id,
+                        "content": _clip(result.as_message(), self.max_observation_chars),
+                    }
+                    messages.append(tool_message)
+                    stagnation_reason = _stagnation_reason(
+                        no_progress_steps=no_progress_steps,
+                        no_progress_budget=self.no_progress_step_budget,
+                        repeated_tool_failure_count=repeated_tool_failure_count,
+                        repeated_tool_failure_budget=self.repeated_tool_failure_budget,
+                    )
+                    if stagnation_reason is not None:
+                        return self._failed(
+                            emit,
+                            run_events,
+                            run_id,
+                            task,
+                            step,
+                            "检测到连续无进展或重复工具失败，运行提前阻塞",
+                            parent_id=progress_event.event_id,
+                            continue_session=is_session_run,
+                            messages=messages,
+                            completion_status="blocked",
+                            termination_reason="stagnated",
+                            completion_rejections=completion_rejections,
+                            verification_attempts=len(verification_evidence),
+                            repeated_failure_count=verification_repeat_count,
+                            no_progress_steps=no_progress_steps,
+                            repeated_tool_failure_count=repeated_tool_failure_count,
+                            patch_review=patch_review,
+                        )
 
             return self._failed(
                 emit,
@@ -616,6 +873,14 @@ class AgentRuntime:
                 f"达到最大步数 {self.max_steps}，模型仍未完成任务",
                 continue_session=is_session_run,
                 messages=messages,
+                completion_status="blocked",
+                termination_reason="max_steps",
+                completion_rejections=completion_rejections,
+                verification_attempts=len(verification_evidence),
+                repeated_failure_count=verification_repeat_count,
+                no_progress_steps=no_progress_steps,
+                repeated_tool_failure_count=repeated_tool_failure_count,
+                patch_review=patch_review,
             )
         except Exception as exc:
             return self._failed(
@@ -641,10 +906,31 @@ class AgentRuntime:
         parent_id: str | None = None,
         continue_session: bool = False,
         messages: Sequence[Mapping[str, Any]] = (),
+        completion_status: str = "blocked",
+        termination_reason: str = "run_failed",
+        completion_rejections: int = 0,
+        verification_attempts: int = 0,
+        repeated_failure_count: int = 0,
+        no_progress_steps: int = 0,
+        repeated_tool_failure_count: int = 0,
+        patch_review: PatchReviewEvidence | None = None,
     ) -> RunResult:
         failed_event = emit(
             "run_failed",
-            {"success": False, "steps": steps, "error": error},
+            {
+                "success": False,
+                "steps": steps,
+                "steps_used": steps,
+                "error": error,
+                "completion_status": completion_status,
+                "termination_reason": termination_reason,
+                "completion_rejections": completion_rejections,
+                "verification_attempts": verification_attempts,
+                "repeated_failure_count": repeated_failure_count,
+                "no_progress_steps": no_progress_steps,
+                "repeated_tool_failure_count": repeated_tool_failure_count,
+                "patch_review": patch_review.to_dict() if patch_review else None,
+            },
             parent_id=parent_id,
         )
         if continue_session:
@@ -661,6 +947,15 @@ class AgentRuntime:
             run_events,
             error=error,
             session_id=self._session_id,
+            completion_status=completion_status,
+            termination_reason=termination_reason,
+            steps_used=steps,
+            completion_rejections=completion_rejections,
+            verification_attempts=verification_attempts,
+            repeated_failure_count=repeated_failure_count,
+            no_progress_steps=no_progress_steps,
+            repeated_tool_failure_count=repeated_tool_failure_count,
+            patch_review=patch_review,
         )
 
     run_task = run
@@ -793,6 +1088,143 @@ def _executor_name(executor: ToolExecutor) -> str:
     if isinstance(name, str) and name.strip():
         return name.strip()
     return type(executor).__name__
+
+
+def _verification_spec(contract: CompletionContract) -> VerificationSpec | None:
+    value = getattr(contract, "verification_spec", None)
+    return value if isinstance(value, VerificationSpec) else None
+
+
+def _completion_contract_metadata(contract: CompletionContract) -> dict[str, Any]:
+    spec = _verification_spec(contract)
+    result: dict[str, Any] = {
+        "patch_review_required": bool(
+            getattr(contract, "patch_review_required", False)
+        )
+    }
+    if spec is not None:
+        result["verification_spec"] = {
+            "kind": spec.kind,
+            "commands": list(spec.commands),
+            "scope": list(spec.scope),
+            "required": spec.required,
+            "allow_unverified": spec.allow_unverified,
+        }
+    return result
+
+
+def _verification_executor_metadata(executor: VerificationExecutor) -> dict[str, Any]:
+    return {
+        "adapter": str(getattr(executor, "name", type(executor).__name__)),
+        "actual_executor": str(getattr(executor, "actual_executor", "unknown")),
+        "requested_image": getattr(executor, "requested_image", None),
+        "fallback": bool(getattr(executor, "fallback", False)),
+    }
+
+
+def _run_patch_review(reviewer: Any | None) -> PatchReviewEvidence | None:
+    if reviewer is None:
+        return None
+    try:
+        value = reviewer.review()
+    except Exception as exc:
+        return PatchReviewEvidence(
+            passed=False,
+            empty_patch=True,
+            reason=f"补丁审查异常: {type(exc).__name__}: {exc}",
+        )
+    if isinstance(value, PatchReviewEvidence):
+        return value
+    if isinstance(value, Mapping):
+        return PatchReviewEvidence(
+            passed=bool(value.get("passed")),
+            empty_patch=bool(value.get("empty_patch", False)),
+            changed_files=tuple(str(item) for item in value.get("changed_files", ())),
+            tracked_changed_files=tuple(
+                str(item) for item in value.get("tracked_changed_files", ())
+            ),
+            untracked_files=tuple(str(item) for item in value.get("untracked_files", ())),
+            removed_files=tuple(str(item) for item in value.get("removed_files", ())),
+            suspicious_files=tuple(str(item) for item in value.get("suspicious_files", ())),
+            excluded_files=tuple(str(item) for item in value.get("excluded_files", ())),
+            reason=str(value.get("reason", "")),
+        )
+    return PatchReviewEvidence(
+        passed=False,
+        empty_patch=True,
+        reason="补丁审查器返回了无法识别的结果",
+    )
+
+
+def _blocked_decision(
+    decision: CompletionDecision,
+    *,
+    reason: str,
+    repeated_failure_count: int,
+) -> CompletionDecision:
+    return CompletionDecision(
+        False,
+        decision.reason,
+        missing=decision.missing,
+        feedback=(
+            decision.feedback
+            + "\n完成拒绝预算已耗尽，运行被标记为 blocked；请改变策略或明确报告无法验证。"
+        ),
+        status="blocked",
+        termination_reason=reason,
+        verification_attempts=decision.verification_attempts,
+        repeated_failure_count=repeated_failure_count,
+        patch_review=decision.patch_review,
+    )
+
+
+def _tool_observation_fingerprint(call: ToolCall, result: ToolResult) -> str:
+    output = str(result.output)
+    if len(output) > 4_000:
+        output = output[:4_000]
+    return json.dumps(
+        {
+            "tool": call.name,
+            "arguments": dict(call.arguments),
+            "success": result.success,
+            "output": output,
+            "error": result.error,
+            "files_changed": list(result.files_changed),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+
+
+def _tool_signature(call: ToolCall) -> str:
+    return hashlib.sha256(
+        json.dumps(
+            {"tool": call.name, "arguments": dict(call.arguments)},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _stagnation_reason(
+    *,
+    no_progress_steps: int,
+    no_progress_budget: int | None,
+    repeated_tool_failure_count: int,
+    repeated_tool_failure_budget: int | None,
+) -> str | None:
+    if (
+        repeated_tool_failure_budget is not None
+        and repeated_tool_failure_count + 1 >= repeated_tool_failure_budget
+    ):
+        return "repeated_tool_failure"
+    if no_progress_budget is not None and no_progress_steps >= no_progress_budget:
+        return "no_progress"
+    return None
 
 
 __all__ = ["AgentRuntime", "RunResult"]

@@ -15,10 +15,80 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-from typing import Any, Mapping
+from typing import Any, Mapping, Protocol
 from uuid import uuid4
 
+from .completion import VerificationEvidence
+from .process_tree import run_with_tree_cleanup
 from .tools.base import ToolResult
+
+
+class VerificationExecutor(Protocol):
+    """Replaceable seam for adapting run_command results into verification evidence."""
+
+    name: str
+
+    def observe(
+        self,
+        *,
+        kind: str,
+        command: str,
+        result: ToolResult,
+        step: int,
+        sequence: int,
+    ) -> VerificationEvidence:
+        ...
+
+
+class ToolResultVerificationExecutor:
+    """Default adapter: observe the selected Executor's existing command result.
+
+    It does not execute a second command. This keeps verification in the same
+    run_command environment while allowing benchmarks/embedders to replace the
+    observation policy with a fake or container-aware adapter.
+    """
+
+    name = "tool-result"
+
+    def __init__(
+        self,
+        *,
+        actual_executor: str = "local",
+        requested_image: str | None = None,
+        fallback: bool = False,
+        config: Mapping[str, Any] | None = None,
+    ) -> None:
+        self.actual_executor = str(actual_executor)
+        self.requested_image = requested_image
+        self.fallback = bool(fallback)
+        self.config = dict(config or {})
+
+    def observe(
+        self,
+        *,
+        kind: str,
+        command: str,
+        result: ToolResult,
+        step: int,
+        sequence: int,
+    ) -> VerificationEvidence:
+        metadata = {
+            "verification_executor": self.name,
+            "actual_executor": self.actual_executor,
+            "requested_image": self.requested_image,
+            "fallback": self.fallback,
+            **self.config,
+        }
+        return VerificationEvidence(
+            kind=kind,
+            command=command,
+            success=result.success,
+            output=result.output,
+            error=result.error,
+            step=step,
+            sequence=sequence,
+            metadata=metadata,
+        )
 
 
 class WorkspaceViolation(ValueError):
@@ -335,22 +405,20 @@ class RestrictedLocalExecutor:
         executable = "cmd.exe" if os.name == "nt" else "/bin/sh"
         if os.name == "nt":
             executable = env.get("COMSPEC") or shutil.which("cmd.exe") or executable
-        try:
-            completed = subprocess.run(
-                command,
-                cwd=str(cwd),
-                shell=True,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-                env=env,
-                executable=executable,
-            )
-        except subprocess.TimeoutExpired as exc:
-            partial_stdout = exc.stdout or ""
-            partial_stderr = exc.stderr or ""
+        completed, timed_out = run_with_tree_cleanup(
+            command,
+            cwd=str(cwd),
+            shell=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            env=env,
+            executable=executable,
+        )
+        if timed_out:
+            partial_stdout = completed.stdout or ""
+            partial_stderr = completed.stderr or ""
             if isinstance(partial_stdout, bytes):
                 partial_stdout = partial_stdout.decode("utf-8", errors="replace")
             if isinstance(partial_stderr, bytes):
@@ -714,32 +782,15 @@ class DockerExecutor(RestrictedLocalExecutor):
         )
         environment = _docker_cli_environment()
         try:
-            completed = subprocess.run(
+            completed, timed_out = run_with_tree_cleanup(
                 docker_command,
                 cwd=str(self.workspace),
                 stdin=subprocess.DEVNULL,
-                capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 timeout=timeout,
                 env=environment,
-            )
-        except subprocess.TimeoutExpired as exc:
-            cleaned = self._remove_container(container_name, environment)
-            partial = _timeout_output(exc)
-            output, truncated = _limit_text(partial, self.limits.max_output_chars)
-            return ToolResult(
-                output=f"Docker 命令超时（{timeout:g}s）\n{output}" if output else f"Docker 命令超时（{timeout:g}s）",
-                success=False,
-                error="docker command timeout",
-                metadata=self._audit_metadata(
-                    container=container_name,
-                    cwd=relative_cwd,
-                    timeout=True,
-                    container_cleanup=cleaned,
-                    truncated=truncated,
-                ),
             )
         except KeyboardInterrupt:
             self._remove_container(container_name, environment)
@@ -760,6 +811,25 @@ class DockerExecutor(RestrictedLocalExecutor):
                 metadata=self._audit_metadata(
                     container=container_name,
                     cwd=relative_cwd,
+                ),
+            )
+
+        if timed_out:
+            # 进程树已被 run_with_tree_cleanup 终止；再强制移除容器，避免
+            # 超时后容器继续占用工作区挂载。
+            cleaned = self._remove_container(container_name, environment)
+            partial = _timeout_output(completed)
+            output, truncated = _limit_text(partial, self.limits.max_output_chars)
+            return ToolResult(
+                output=f"Docker 命令超时（{timeout:g}s）\n{output}" if output else f"Docker 命令超时（{timeout:g}s）",
+                success=False,
+                error="docker command timeout",
+                metadata=self._audit_metadata(
+                    container=container_name,
+                    cwd=relative_cwd,
+                    timeout=True,
+                    container_cleanup=cleaned,
+                    truncated=truncated,
                 ),
             )
 
@@ -882,4 +952,6 @@ __all__ = [
     "DockerExecutor",
     "LocalExecutor",
     "DryRunExecutor",
+    "VerificationExecutor",
+    "ToolResultVerificationExecutor",
 ]

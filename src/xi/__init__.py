@@ -25,6 +25,7 @@ from .context import ContextBuilder, RepoMapContextBuilder, SearchContextBuilder
 from .events import Event, EventCollection, JsonlSessionStore, MemorySessionStore
 from .executor import DockerExecutor, DryRunExecutor, ExecutionLimits, RestrictedLocalExecutor
 from .models import ModelResponse, OpenAICompatibleModel, OpenAIModel, ScriptedModel, ToolCall
+from .process_tree import child_process_group_kwargs, run_with_tree_cleanup, terminate_process_tree
 from .runtime import AgentRuntime, RunResult
 from .session import RecoveryPoint, SessionProjection, SessionProjectionError, project_session
 from .worktree import WorktreeCleanup, WorktreeError, WorktreeManager, WorktreeRecord
@@ -64,6 +65,9 @@ __all__ = [
     "ScriptedModel",
     "OpenAICompatibleModel",
     "OpenAIModel",
+    "child_process_group_kwargs",
+    "terminate_process_tree",
+    "run_with_tree_cleanup",
     "WorktreeCleanup",
     "WorktreeError",
     "WorktreeManager",
