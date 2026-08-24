@@ -95,6 +95,7 @@ class AgentRuntime:
         verification_executor: VerificationExecutor | None = None,
         no_progress_step_budget: int | None = None,
         repeated_tool_failure_budget: int | None = None,
+        empty_reply_retry_budget: int = 2,
     ) -> None:
         self.model = model
         self.workspace = Path(workspace).expanduser().resolve()
@@ -154,6 +155,11 @@ class AgentRuntime:
             or int(repeated_tool_failure_budget) < 1
         ):
             raise ValueError("repeated_tool_failure_budget 必须是正整数或 None")
+        if (
+            isinstance(empty_reply_retry_budget, bool)
+            or int(empty_reply_retry_budget) < 0
+        ):
+            raise ValueError("empty_reply_retry_budget 必须是非负整数")
         self.no_progress_step_budget = (
             int(no_progress_step_budget) if no_progress_step_budget is not None else None
         )
@@ -162,6 +168,7 @@ class AgentRuntime:
             if repeated_tool_failure_budget is not None
             else None
         )
+        self.empty_reply_retry_budget = int(empty_reply_retry_budget)
         self.verification_executor = verification_executor or ToolResultVerificationExecutor(
             actual_executor=_executor_name(self.executor),
             requested_image=getattr(self.executor, "image", None),
@@ -288,6 +295,7 @@ class AgentRuntime:
         session_parent_id = self._session_parent_id if is_session_run else None
         run_events: list[Event] = []
         started_at = time.monotonic()
+        paused_seconds = 0.0
 
         def emit(
             event_type: str,
@@ -410,7 +418,7 @@ class AgentRuntime:
             turn_parent_id = lifecycle_event.event_id if lifecycle_event else started.event_id
 
             for step in range(1, self.max_steps + 1):
-                elapsed = time.monotonic() - started_at
+                elapsed = time.monotonic() - started_at - paused_seconds
                 if elapsed > self.max_duration_seconds:
                     return self._failed(
                         emit,
@@ -513,6 +521,85 @@ class AgentRuntime:
                     usage=response.usage,
                 )
                 messages.append(_assistant_message(response))
+                if not response.tool_calls and not (response.text or "").strip():
+                    # Some models occasionally end a step with an empty reply
+                    # and no tool call (finish_reason=stop, content="").  Treat
+                    # that as a transient failure instead of "completing": ask
+                    # the model to respond again up to the retry budget before
+                    # falling back to the explicit empty-text marker.
+                    empty_retries = 0
+                    retried_ok = False
+                    if self.empty_reply_retry_budget > 0:
+                        for _retry in range(self.empty_reply_retry_budget):
+                            empty_retries += 1
+                            retry_message = {
+                                "role": "user",
+                                "content": (
+                                    "你刚才返回了空回复。请重新回答：要么给出最终文本，"
+                                    "要么调用工具继续工作，不要返回空内容。"
+                                ),
+                            }
+                            messages.append(retry_message)
+                            retry_event = emit(
+                                "empty_reply_retried",
+                                {
+                                    "step": step,
+                                    "retry": empty_retries,
+                                },
+                                parent_id=response_event.event_id,
+                            )
+                            try:
+                                retried = self.model.complete(
+                                    messages,
+                                    self.tools.definitions(),
+                                )
+                                retried = ModelResponse.from_value(retried)
+                            except Exception as exc:
+                                return self._failed(
+                                    emit,
+                                    run_events,
+                                    run_id,
+                                    task,
+                                    step,
+                                    f"模型调用失败: {exc}",
+                                    parent_id=retry_event.event_id,
+                                    continue_session=is_session_run,
+                                    messages=messages,
+                                )
+                            retried_event = emit(
+                                "model_responded",
+                                {
+                                    "step": step,
+                                    "text": _clip(
+                                        retried.text, self.max_observation_chars
+                                    ),
+                                    "tool_calls": [
+                                        {
+                                            "id": call.id,
+                                            "name": call.name,
+                                            "arguments": call.arguments,
+                                        }
+                                        for call in retried.tool_calls
+                                    ],
+                                    "finish_reason": retried.finish_reason,
+                                },
+                                parent_id=retry_event.event_id,
+                                usage=retried.usage,
+                            )
+                            messages.append(_assistant_message(retried))
+                            if retried.tool_calls or (retried.text or "").strip():
+                                response = retried
+                                response_event = retried_event
+                                retried_ok = True
+                                break
+                            turn_parent_id = retried_event.event_id
+                            response_event = retried_event
+                            continue
+                    if not retried_ok:
+                        response = ModelResponse(
+                            text="模型未返回文本。",
+                            finish_reason=response.finish_reason,
+                        )
                 if not response.tool_calls:
                     final_text = response.text or "模型未返回文本。"
                     patch_review = _run_patch_review(self.patch_reviewer)
@@ -606,7 +693,7 @@ class AgentRuntime:
                             "success": True,
                             "steps": step,
                             "text": _clip(final_text, self.max_observation_chars),
-                            "duration_seconds": round(time.monotonic() - started_at, 3),
+                            "duration_seconds": round(time.monotonic() - started_at - paused_seconds, 3),
                             "completion_contract": completion_contract_name,
                             "completion_status": completion.status,
                             "termination_reason": completion.termination_reason,
@@ -683,11 +770,14 @@ class AgentRuntime:
                         approved = self.auto_approve
                         approval_error: str | None = None
                         if not approved and is_interactive and approve is not None:
+                            approval_wait_started = time.monotonic()
                             try:
                                 approved = bool(approve(call.name, call.arguments, decision))
                             except Exception as exc:
                                 approval_error = str(exc)
                                 approved = False
+                            finally:
+                                paused_seconds += time.monotonic() - approval_wait_started
                         if approved:
                             approval_reason = "人工确认通过"
                         elif approval_error:

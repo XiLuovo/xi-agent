@@ -158,7 +158,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="显式启用上下文压缩的字符预算；默认关闭（不是 token 计数）",
     )
     parser.add_argument("--max-steps", type=int, default=20)
-    parser.add_argument("--max-duration", type=float, default=300.0)
+    parser.add_argument(
+        "--max-duration",
+        type=float,
+        default=None,
+        help="运行时长上限（秒）；默认交互模式 1800，headless 300",
+    )
     parser.add_argument("--model-timeout", type=float, default=60.0)
     parser.add_argument("--command-timeout", type=float, default=30.0)
     parser.add_argument(
@@ -273,6 +278,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--repeated-tool-failure-budget",
         type=int,
         help="相同失败工具调用重复上限；默认关闭",
+    )
+    parser.add_argument(
+        "--empty-reply-retry-budget",
+        type=int,
+        default=2,
+        help="模型返回空回复时的自动重试次数上限；默认 2，0 表示关闭",
     )
     parser.add_argument(
         "--verification-executor",
@@ -429,7 +440,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             ),
             completion_contract=completion_contract,
             max_steps=args.max_steps,
-            max_duration_seconds=args.max_duration,
+            max_duration_seconds=(
+                args.max_duration
+                if args.max_duration is not None
+                else (1800.0 if prompt is None else 300.0)
+            ),
             interactive=prompt is None,
             auto_approve=args.auto_approve,
             approval_callback=_approval_prompt,
@@ -441,6 +456,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             verification_executor=verification_executor,
             no_progress_step_budget=args.no_progress_step_budget,
             repeated_tool_failure_budget=args.repeated_tool_failure_budget,
+            empty_reply_retry_budget=args.empty_reply_retry_budget,
         )
         if session_action == "resume" and projection is not None:
             runtime.restore_session(projection)
