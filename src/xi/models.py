@@ -246,9 +246,8 @@ class OpenAICompatibleModel:
         if self.temperature is not None:
             kwargs["temperature"] = self.temperature
         response = self.client.chat.completions.create(**kwargs)
-        choice = response.choices[0]
-        message = choice.message
-        raw_text = message.content or ""
+        payload = _normalize_chat_completion(response)
+        raw_text = payload["content"] or ""
         if isinstance(raw_text, str):
             text = raw_text
         elif isinstance(raw_text, Sequence) and not isinstance(raw_text, (bytes, bytearray)):
@@ -264,28 +263,85 @@ class OpenAICompatibleModel:
         else:
             text = str(raw_text)
         calls: list[ToolCall] = []
-        for call in getattr(message, "tool_calls", None) or []:
-            function = call.function
+        for call in payload["tool_calls"]:
             calls.append(
                 ToolCall(
-                    id=str(call.id),
-                    name=str(function.name),
-                    arguments=_parse_arguments(function.arguments),
+                    id=str(call["id"]),
+                    name=str(call["name"]),
+                    arguments=_parse_arguments(call["arguments"]),
                 )
             )
-        usage_value = getattr(response, "usage", None)
-        usage: dict[str, Any] = {}
-        if usage_value is not None:
-            if hasattr(usage_value, "model_dump"):
-                usage = dict(usage_value.model_dump())
-            elif hasattr(usage_value, "__dict__"):
-                usage = dict(vars(usage_value))
         return ModelResponse(
             text=text,
             tool_calls=calls,
-            usage=usage,
-            finish_reason=getattr(choice, "finish_reason", None),
+            usage=payload["usage"],
+            finish_reason=payload["finish_reason"],
         )
+
+
+def _normalize_chat_completion(value: Any) -> dict[str, Any]:
+    """Normalize an OpenAI-compatible chat completion into plain data.
+
+    Standard SDK responses expose ``choices`` directly.  Some compatible
+    gateways wrap the payload in an envelope such as ``{"data": {...},
+    "success": true}``, which leaves the SDK's ``choices`` attribute empty;
+    fall back to that envelope payload and raise a clear error when no usable
+    completion is present.
+    """
+
+    if getattr(value, "choices", None) is None:
+        data = getattr(value, "data", None)
+        if data is not None:
+            value = data
+    if not isinstance(value, Mapping):
+        if hasattr(value, "model_dump"):
+            value = value.model_dump()
+        else:
+            raise RuntimeError(f"模型端点返回无法识别的响应: {type(value).__name__}")
+    raw_choices = value.get("choices")
+    if not isinstance(raw_choices, (list, tuple)) or not raw_choices:
+        raise RuntimeError("模型端点响应缺少 choices 列表")
+    choice = raw_choices[0]
+    if not isinstance(choice, Mapping):
+        if not hasattr(choice, "model_dump"):
+            raise RuntimeError("模型端点响应缺少 choices[0] 对象")
+        choice = choice.model_dump()
+    message = choice.get("message")
+    if not isinstance(message, Mapping):
+        if not hasattr(message, "model_dump"):
+            raise RuntimeError("模型端点响应缺少 message 对象")
+        message = message.model_dump()
+    calls: list[dict[str, Any]] = []
+    for call in list(message.get("tool_calls") or []):
+        if not isinstance(call, Mapping):
+            if not hasattr(call, "model_dump"):
+                continue
+            call = call.model_dump()
+        function = call.get("function")
+        if not isinstance(function, Mapping):
+            if hasattr(function, "model_dump"):
+                function = function.model_dump()
+            else:
+                function = None
+        calls.append(
+            {
+                "id": call.get("id"),
+                "name": (function or {}).get("name"),
+                "arguments": (function or {}).get("arguments"),
+            }
+        )
+    usage = value.get("usage")
+    if usage is not None and not isinstance(usage, Mapping):
+        if hasattr(usage, "model_dump"):
+            usage = usage.model_dump()
+        elif hasattr(usage, "__dict__"):
+            usage = vars(usage)
+    return {
+        "content": message.get("content"),
+        "tool_calls": calls,
+        "usage": usage if isinstance(usage, Mapping) else {},
+        "finish_reason": choice.get("finish_reason"),
+    }
 
 
 def _parse_arguments(value: Any) -> dict[str, Any]:
