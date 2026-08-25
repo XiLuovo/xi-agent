@@ -19,21 +19,79 @@ class SearchContextBuilder:
 
     strategy = "search"
 
-    def __init__(self, *, max_instruction_chars: int = 12_000) -> None:
+    def __init__(
+        self,
+        *,
+        max_instruction_chars: int = 12_000,
+        direct_reply_markers: tuple[str, ...] = (
+            "直接回答",
+            "不需要工具",
+            "不要修改文件",
+            "不要改代码",
+            "只回答",
+        ),
+        action_markers: tuple[str, ...] = (
+            "修复",
+            "修改",
+            "实现",
+            "重构",
+            "删除",
+            "新增",
+            "补丁",
+            "运行",
+            "执行",
+            "测试",
+            "提交",
+        ),
+    ) -> None:
         self.max_instruction_chars = max_instruction_chars
+        self.direct_reply_markers = direct_reply_markers
+        self.action_markers = action_markers
 
     def build(self, task: str, workspace: Path) -> str:
         instructions = _load_instructions(workspace, self.max_instruction_chars)
-        guidance = (
-            "你是 Xi，一个在受限工作区内工作的 Python Coding Agent。"
-            "先搜索并读取相关代码，再用 apply_patch 修改；修改后运行任务要求的测试。"
-            "只通过提供的工具访问工作区，不要臆测文件内容。完成后给出简洁总结。"
-        )
+        if self._wants_direct_reply(task):
+            guidance = (
+                "你是 Xi。这条任务只需要直接回答，不需要搜索文件、修改代码或运行命令。"
+                "请给出完整、清晰的最终答案。"
+            )
+        else:
+            guidance = (
+                "你是 Xi，一个在受限工作区内工作的 Python Coding Agent。"
+                "先搜索并读取相关代码，再用 apply_patch 修改；修改后运行任务要求的测试。"
+                "只通过提供的工具访问工作区，不要臆测文件内容。完成后给出简洁总结。"
+            )
         if instructions:
             guidance += f"\n\n工作区规则（AGENTS.md）：\n{instructions}"
         if task:
             guidance += f"\n\n当前任务：{task}"
         return guidance
+
+    def _wants_direct_reply(self, task: str) -> bool:
+        """Skip the tool workflow only when the task asks for it unambiguously.
+
+        The two misreadings are not symmetric. Treating a question as a coding
+        task merely wastes a few exploration steps, while treating a coding
+        task as a question silently skips the requested work. So a marker is
+        necessary but not sufficient: any remaining sign of a requested action
+        vetoes direct-reply mode. Matched markers are removed before that
+        check, otherwise a marker such as "不要修改文件" would veto itself.
+        """
+
+        if not task:
+            return False
+        residual = task.casefold()
+        matched = False
+        for marker in self.direct_reply_markers:
+            folded = marker.casefold()
+            if folded in residual:
+                matched = True
+                residual = residual.replace(folded, " ")
+        if not matched:
+            return False
+        return not any(
+            marker.casefold() in residual for marker in self.action_markers
+        )
 
 
 class RepoMapContextBuilder:
