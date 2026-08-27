@@ -74,38 +74,20 @@ class ToolRegistry:
     def __init__(self, tools: Sequence[Tool] | None = None) -> None:
         self._tools: dict[str, Tool] = {}
         for tool in tools or []:
-            self.register(tool)
-
-    def register(self, tool: Tool) -> None:
-        if not tool.name:
-            raise ValueError("tool name cannot be empty")
-        if tool.name in self._tools:
-            raise ValueError(f"duplicate tool: {tool.name}")
-        self._tools[tool.name] = tool
-
-    def get(self, name: str) -> Tool | None:
-        return self._tools.get(name)
-
-    def require(self, name: str) -> Tool:
-        tool = self.get(name)
-        if tool is None:
-            raise KeyError(f"unknown tool: {name}")
-        return tool
+            if not tool.name:
+                raise ValueError("tool name cannot be empty")
+            if tool.name in self._tools:
+                raise ValueError(f"duplicate tool: {tool.name}")
+            self._tools[tool.name] = tool
 
     def definitions(self) -> list[Mapping[str, Any]]:
         return [tool.definition() for tool in self._tools.values()]
 
-    def names(self) -> tuple[str, ...]:
-        return tuple(self._tools)
-
     def invoke(self, name: str, executor: ToolExecutor, arguments: Mapping[str, Any]) -> ToolResult:
-        return self.require(name).invoke(executor, arguments)
-
-    def __contains__(self, name: str) -> bool:
-        return name in self._tools
-
-    def __iter__(self):
-        return iter(self._tools.values())
+        tool = self._tools.get(name)
+        if tool is None:
+            raise KeyError(f"unknown tool: {name}")
+        return tool.invoke(executor, arguments)
 
 
 __all__ = ["Tool", "ToolExecutor", "ToolResult", "BaseTool", "ToolRegistry"]

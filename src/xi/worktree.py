@@ -174,10 +174,9 @@ class WorktreeManager:
                     time.sleep(self.remove_retry_delay_seconds)
                     self._git_best_effort(record.source_repo, "worktree", "prune")
                 continue
-            # 成功
             record.state = "removed"
             return WorktreeCleanup(removed=True, retained=False, state=record.state)
-        # 两次都失败：保持现有 cleanup_failed 语义，不吞掉错误。
+        # 两次都失败：错误必须保留，不能吞掉。
         record.state = "cleanup_failed"
         suffix = (
             f"（已等待 {self.remove_retry_delay_seconds:g}s 重试一次仍失败）"

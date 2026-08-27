@@ -6,7 +6,10 @@ import ast
 import os
 from pathlib import Path
 import re
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:  # pragma: no cover - import cycle guard
+    from .repomap import MapSelection
 
 
 class ContextBuilder(Protocol):
@@ -15,7 +18,14 @@ class ContextBuilder(Protocol):
 
 
 class SearchContextBuilder:
-    """Build a compact system context and let the agent search on demand."""
+    """Build a compact system context and let the agent search on demand.
+
+    Capability Gating v1: task understanding no longer lives in prompt
+    keywords. The guidance is neutral about intent — the model may answer
+    directly or use read-only tools as needed — while side effects stay under
+    the runtime Capability Gate (see ``xi.capability``), not under string
+    matching here.
+    """
 
     strategy = "search"
 
@@ -23,75 +33,24 @@ class SearchContextBuilder:
         self,
         *,
         max_instruction_chars: int = 12_000,
-        direct_reply_markers: tuple[str, ...] = (
-            "直接回答",
-            "不需要工具",
-            "不要修改文件",
-            "不要改代码",
-            "只回答",
-        ),
-        action_markers: tuple[str, ...] = (
-            "修复",
-            "修改",
-            "实现",
-            "重构",
-            "删除",
-            "新增",
-            "补丁",
-            "运行",
-            "执行",
-            "测试",
-            "提交",
-        ),
     ) -> None:
         self.max_instruction_chars = max_instruction_chars
-        self.direct_reply_markers = direct_reply_markers
-        self.action_markers = action_markers
 
     def build(self, task: str, workspace: Path) -> str:
         instructions = _load_instructions(workspace, self.max_instruction_chars)
-        if self._wants_direct_reply(task):
-            guidance = (
-                "你是 Xi。这条任务只需要直接回答，不需要搜索文件、修改代码或运行命令。"
-                "请给出完整、清晰的最终答案。"
-            )
-        else:
-            guidance = (
-                "你是 Xi，一个在受限工作区内工作的 Python Coding Agent。"
-                "先搜索并读取相关代码，再用 apply_patch 修改；修改后运行任务要求的测试。"
-                "只通过提供的工具访问工作区，不要臆测文件内容。完成后给出简洁总结。"
-            )
+        guidance = (
+            "你是 Xi，一个在受限工作区内工作的 Python Coding Agent。"
+            "如果任务是一个问题或解释请求，直接给出完整、清晰的答案，不必使用工具；"
+            "如果需要了解工作区，可以先用只读工具搜索并读取相关代码。"
+            "只有当用户明确要求修改项目时才产生副作用：先用 apply_patch 修改，"
+            "再运行任务要求的测试；未经授权的修改请求会被拒绝。"
+            "只通过提供的工具访问工作区，不要臆测文件内容。完成后给出简洁总结。"
+        )
         if instructions:
             guidance += f"\n\n工作区规则（AGENTS.md）：\n{instructions}"
         if task:
             guidance += f"\n\n当前任务：{task}"
         return guidance
-
-    def _wants_direct_reply(self, task: str) -> bool:
-        """Skip the tool workflow only when the task asks for it unambiguously.
-
-        The two misreadings are not symmetric. Treating a question as a coding
-        task merely wastes a few exploration steps, while treating a coding
-        task as a question silently skips the requested work. So a marker is
-        necessary but not sufficient: any remaining sign of a requested action
-        vetoes direct-reply mode. Matched markers are removed before that
-        check, otherwise a marker such as "不要修改文件" would veto itself.
-        """
-
-        if not task:
-            return False
-        residual = task.casefold()
-        matched = False
-        for marker in self.direct_reply_markers:
-            folded = marker.casefold()
-            if folded in residual:
-                matched = True
-                residual = residual.replace(folded, " ")
-        if not matched:
-            return False
-        return not any(
-            marker.casefold() in residual for marker in self.action_markers
-        )
 
 
 class RepoMapContextBuilder:
@@ -144,6 +103,147 @@ class RepoMapContextBuilder:
         if task:
             guidance += f"\n\n当前任务：{task}"
         return guidance
+
+
+class RepoGraphContextBuilder:
+    """Build a dependency-ranked repository map before model execution.
+
+    Unlike ``RepoMapContextBuilder``, which lists files and symbols in
+    traversal order, this builder resolves Python imports into a graph, ranks
+    files and definitions by task-biased relevance, and fills the character
+    budget in rank order.
+
+    Provenance: the architecture (symbol index, dependency-graph ranking,
+    budgeted selection) comes from Aider's repo map; see
+    ``docs/design/repo-graph-v1.md`` section 2.
+
+    Two honest boundaries, both recorded in the returned selection:
+
+    * The graph layer is Python-only. Other languages contribute no edges.
+    * Identifier matching is ASCII, so a task written entirely in another
+      script personalizes nothing and the ranking degrades to static
+      centrality -- no better than the plain symbol map.
+    """
+
+    strategy = "repo-graph"
+
+    def __init__(
+        self,
+        *,
+        max_instruction_chars: int = 12_000,
+        max_map_chars: int = 16_000,
+        max_files: int = 240,
+        max_depth: int = 8,
+        max_symbols_per_file: int = 20,
+        max_source_bytes: int = 256_000,
+        max_parsed_files: int = 2_000,
+        max_build_seconds: float = 5.0,
+    ) -> None:
+        self.max_instruction_chars = max(0, int(max_instruction_chars))
+        self.max_map_chars = max(512, int(max_map_chars))
+        self.max_files = max(1, int(max_files))
+        self.max_depth = max(0, int(max_depth))
+        self.max_symbols_per_file = max(1, int(max_symbols_per_file))
+        self.max_source_bytes = max(1_024, int(max_source_bytes))
+        self.max_parsed_files = max(1, int(max_parsed_files))
+        self.max_build_seconds = max(0.0, float(max_build_seconds))
+        # Imported lazily: repomap depends on this module's file-walk seams, so
+        # a module-level import would be circular.
+        from .repomap import ParseCache
+
+        self._cache = ParseCache()
+        self._last_selection: MapSelection | None = None
+        self._last_full_ranking: tuple[tuple[str, float], ...] = ()
+
+    @property
+    def last_selection(self) -> MapSelection | None:
+        """The most recent build's audit record, for Trace payloads."""
+
+        return self._last_selection
+
+    @property
+    def last_full_ranking(self) -> tuple[tuple[str, float], ...]:
+        """The complete file ranking, untruncated.
+
+        ``MapSelection.files_ranked`` is deliberately capped so a Trace stays a
+        reasonable size. Offline evaluation needs the whole ordering to tell a
+        low rank apart from an absent one, so it is kept here rather than
+        widening the Trace payload for every run.
+        """
+
+        return self._last_full_ranking
+
+    def build(self, task: str, workspace: Path) -> str:
+        workspace = Path(workspace).expanduser().resolve()
+        instructions = _load_instructions(workspace, self.max_instruction_chars)
+        repository_map, selection, full_ranking = self._build_map(task, workspace)
+        self._last_selection = selection
+        self._last_full_ranking = full_ranking
+
+        guidance = (
+            "你是 Xi，一个在受限工作区内工作的 Python Coding Agent。"
+            "下面的仓库地图按依赖关系与当前任务的相关性排序，越靠前越可能相关，"
+            "但排序只是启发式，不代表正确答案；修改前仍需用工具读取真实文件。"
+            "地图可能因预算截断，未列出的文件仍然存在，可用搜索工具查找。"
+            "只通过提供的工具访问工作区，不要臆测未读取的实现。完成后给出简洁总结。"
+        )
+        if instructions:
+            guidance += f"\n\n工作区规则（AGENTS.md）：\n{instructions}"
+        guidance += f"\n\n仓库地图（依赖排序、受限摘要）：\n{repository_map}"
+        if task:
+            guidance += f"\n\n当前任务：{task}"
+        return guidance
+
+    def _build_map(
+        self,
+        task: str,
+        workspace: Path,
+    ) -> tuple[str, MapSelection, tuple[tuple[str, float], ...]]:
+        from .repomap import (
+            MapSelection,
+            build_import_graph,
+            rank_graph,
+            select_map_entries,
+        )
+
+        graph = build_import_graph(
+            workspace,
+            max_files=self.max_files,
+            max_depth=self.max_depth,
+            max_source_bytes=self.max_source_bytes,
+            max_parsed_files=self.max_parsed_files,
+            max_build_seconds=self.max_build_seconds,
+            cache=self._cache,
+        )
+        if not graph.nodes:
+            # No Python files: fall back to the plain symbol map rather than
+            # emitting an empty graph-shaped map.
+            fallback = _build_repository_map(
+                workspace,
+                max_chars=self.max_map_chars,
+                max_files=self.max_files,
+                max_depth=self.max_depth,
+                max_symbols_per_file=self.max_symbols_per_file,
+                max_source_bytes=self.max_source_bytes,
+            )
+            return (
+                fallback,
+                MapSelection.degraded_for(
+                    graph,
+                    budget_chars=self.max_map_chars,
+                    used_chars=len(fallback),
+                    reason="no_python_files",
+                ),
+                (),
+            )
+
+        ranked = rank_graph(graph, task=task)
+        rendered, selection = select_map_entries(
+            graph,
+            ranked,
+            budget_chars=self.max_map_chars,
+        )
+        return rendered, selection, ranked.files
 
 
 _IGNORED_DIRECTORY_NAMES = {
@@ -479,6 +579,37 @@ def _extract_generic_symbols(source: str, suffix: str, limit: int) -> list[str]:
     return symbols
 
 
+def collect_repository_files(
+    workspace: Path,
+    *,
+    max_files: int,
+    max_depth: int,
+) -> tuple[list[Path], bool]:
+    """Public seam over the shared repository walk.
+
+    ``repomap`` needs the exact same readable-file set as the symbol map, so
+    the skip rules stay defined in one place.
+    """
+
+    return _collect_repository_files(
+        workspace,
+        max_files=max_files,
+        max_depth=max_depth,
+    )
+
+
+def read_source(path: Path, max_source_bytes: int) -> str | None:
+    """Public seam over the shared bounded source reader."""
+
+    return _read_source(path, max_source_bytes)
+
+
+def sort_key(value: str) -> tuple[str, str]:
+    """Public seam over the shared deterministic sort key."""
+
+    return _sort_key(value)
+
+
 def _clip_block(value: str, limit: int) -> str:
     if len(value) <= limit:
         return value
@@ -527,4 +658,9 @@ def _load_instructions(workspace: Path, limit: int) -> str:
     return "\n\n".join(chunks)
 
 
-__all__ = ["ContextBuilder", "SearchContextBuilder", "RepoMapContextBuilder"]
+__all__ = [
+    "ContextBuilder",
+    "SearchContextBuilder",
+    "RepoMapContextBuilder",
+    "RepoGraphContextBuilder",
+]

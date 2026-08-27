@@ -21,10 +21,15 @@ from .compaction import (
     DeterministicCompactor,
     message_characters,
 )
-from .context import ContextBuilder, RepoMapContextBuilder, SearchContextBuilder
-from .events import Event, EventCollection, JsonlSessionStore, MemorySessionStore
+from .context import (
+    ContextBuilder,
+    RepoGraphContextBuilder,
+    RepoMapContextBuilder,
+    SearchContextBuilder,
+)
+from .events import Event, JsonlSessionStore, MemorySessionStore
 from .executor import DockerExecutor, DryRunExecutor, ExecutionLimits, RestrictedLocalExecutor
-from .models import ModelResponse, OpenAICompatibleModel, OpenAIModel, ScriptedModel, ToolCall
+from .models import ModelResponse, OpenAICompatibleModel, ScriptedModel, ToolCall
 from .process_tree import child_process_group_kwargs, run_with_tree_cleanup, terminate_process_tree
 from .runtime import AgentRuntime, RunResult
 from .session import RecoveryPoint, SessionProjection, SessionProjectionError, project_session
@@ -51,9 +56,9 @@ __all__ = [
     "ToolExecutionEvidence",
     "ContextBuilder",
     "SearchContextBuilder",
+    "RepoGraphContextBuilder",
     "RepoMapContextBuilder",
     "Event",
-    "EventCollection",
     "MemorySessionStore",
     "JsonlSessionStore",
     "ExecutionLimits",
@@ -64,7 +69,6 @@ __all__ = [
     "ToolCall",
     "ScriptedModel",
     "OpenAICompatibleModel",
-    "OpenAIModel",
     "child_process_group_kwargs",
     "terminate_process_tree",
     "run_with_tree_cleanup",

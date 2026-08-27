@@ -111,9 +111,12 @@ def test_scripted_runtime_reads_patches_runs_command_and_records_trace(tmp_path:
             policy=DefaultPolicy(allowed_commands=[test_command]),
             session_store=store,
             max_steps=6,
+            # Capability Gating v1：固定脚本修复流程是显式实现任务，
+            # Headless 副作用必须显式使用 implement。
+            mode="implement",
         )
         result = runtime.run("修复 bug 并验证", interactive=False)
-        events = store.events()
+        events = store.events
 
     assert result.success is True
     assert result.text == "已修复并验证。"
@@ -202,9 +205,10 @@ def test_evidence_contract_rejects_premature_completion_until_edit_and_verificat
                 required_commands=[test_command],
             ),
             max_steps=6,
+            mode="implement",
         )
         result = runtime.run("修复加法并验证", interactive=False)
-        events = store.events()
+        events = store.events
 
     decisions = [event for event in events if event.type == "completion_decided"]
     assert [event.payload["accepted"] for event in decisions] == [False, True]
@@ -214,3 +218,58 @@ def test_evidence_contract_rejects_premature_completion_until_edit_and_verificat
     assert result.steps == 5
     assert result.text == "已完成修改并通过验证。"
     assert implementation.read_text(encoding="utf-8") == "def add(a, b):\n    return a + b\n"
+
+
+def test_headless_auto_answers_leetcode_question_without_touching_workspace(
+    tmp_path: Path,
+) -> None:
+    """聚焦回归（Capability Gating v1 验收场景）。
+
+    Headless ``auto`` 下运行“请讲解 LeetCode 1872，并给出 Python 解法”，
+    ScriptedModel 返回普通文本：运行成功、工作区没有新文件、Trace 中
+    没有 ``tool_started`` 或 ``file_changed``。
+    """
+
+    model = ScriptedModel(
+        [
+            {
+                "text": (
+                    "LeetCode 1872 石子游戏 VIII：把问题转化为前缀和上的博弈，"
+                    "用后缀最大值一次递推即可，时间复杂度 O(n)。"
+                )
+            }
+        ]
+    )
+    trace_path = tmp_path / ".xi" / "traces" / "leetcode.jsonl"
+    with JsonlSessionStore(trace_path) as store:
+        runtime = AgentRuntime(model, workspace=tmp_path, session_store=store)
+        result = runtime.run(
+            "请讲解 LeetCode 1872，并给出 Python 解法",
+            interactive=False,
+        )
+        events = store.events
+
+    assert result.success is True
+    assert "前缀和" in result.text
+    event_types = [event.type for event in events]
+    # 模型直接返回文本：没有任何工具被提议、启动或改变文件。
+    assert "tool_proposed" not in event_types
+    assert "tool_started" not in event_types
+    assert "file_changed" not in event_types
+    assert event_types[-1] == "run_finished"
+    # run_started 记录结构化能力决策（spec 8）。
+    started = next(event for event in events if event.type == "run_started")
+    assert started.payload["mode"] == "auto"
+    assert started.payload["capability_state"] == "readonly"
+    assert started.payload["side_effects_authorized"] is False
+    assert started.payload["authorization_source"] == "none"
+    # Headless auto 只暴露只读工具定义。
+    requested = next(event for event in events if event.type == "model_requested")
+    assert set(requested.payload["tools"]) <= {"read_file", "search_code"}
+    # 工作区没有新文件（.xi/traces 是 Runtime 自身的基础设施）。
+    created = [
+        path
+        for path in tmp_path.rglob("*")
+        if path.is_file() and ".xi" not in path.parts
+    ]
+    assert created == []

@@ -59,15 +59,15 @@ def test_untracked_only_fails_review_and_tracked_gate(tmp_path: Path) -> None:
     assert missing_review.status == "rejected_continue"
     assert "尚未完成最终补丁审查" in missing_review.missing
 
-    # 默认（require_tracked_change=False）保持兼容：审查失败仍拒绝完成
-    legacy = StrictCompletionContract(
+    # 不启用 tracked 修改门时，审查失败本身仍足以拒绝完成
+    without_gate = StrictCompletionContract(
         require_file_change=False,
         allow_unverified_complete=True,
     )
-    legacy_decision = legacy.evaluate(
+    without_gate_decision = without_gate.evaluate(
         evidence_from_executions([], patch_review=review)
     )
-    assert legacy_decision.status == "rejected_continue"
+    assert without_gate_decision.status == "rejected_continue"
 
 
 def test_allowed_untracked_is_not_blocked(tmp_path: Path) -> None:
@@ -174,10 +174,10 @@ def test_review_respects_caller_provided_git_ignored_files(
     (tmp_path / "gen_header.h").write_bytes(b"#define VERSION 1\n")
     ignored = ("build/out.o", "gen_header.h")
 
-    # 默认行为（不传 git_ignored_files）与现在一致：产物算未跟踪可疑文件
-    legacy_review = WorkspacePatchReviewer(tmp_path, baseline=baseline).review()
-    assert legacy_review.untracked_files == ("build/out.o", "gen_header.h")
-    assert legacy_review.passed is False
+    # 不传 git_ignored_files 时：产物算未跟踪可疑文件
+    default_review = WorkspacePatchReviewer(tmp_path, baseline=baseline).review()
+    assert default_review.untracked_files == ("build/out.o", "gen_header.h")
+    assert default_review.passed is False
 
     # 传入 git 忽略集合后：产物不进 changed/untracked/suspicious，
     # tracked 修改仍被识别，审查可以通过

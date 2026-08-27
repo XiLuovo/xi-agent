@@ -196,6 +196,7 @@ class OpenAICompatibleModel:
         base_url: str | None = None,
         temperature: float | None = None,
         timeout_seconds: float | None = None,
+        max_retries: int | None = None,
         client: Any | None = None,
     ) -> None:
         self.model = model or os.getenv("XI_MODEL") or os.getenv("OPENAI_MODEL") or "gpt-4o-mini"
@@ -210,7 +211,30 @@ class OpenAICompatibleModel:
             except ValueError as exc:
                 raise ValueError("XI_MODEL_TIMEOUT 必须是数字") from exc
         self.timeout_seconds = max(float(configured_timeout), 0.1)
+        configured_retries = max_retries
+        if configured_retries is None:
+            raw_retries = os.getenv("XI_MODEL_MAX_RETRIES", "2")
+            try:
+                configured_retries = int(raw_retries)
+            except ValueError as exc:
+                raise ValueError("XI_MODEL_MAX_RETRIES 必须是整数") from exc
+        self.max_retries = max(int(configured_retries), 0)
         self._client = client
+
+    @property
+    def worst_case_seconds(self) -> float:
+        """Upper bound on one ``complete`` call, retries included.
+
+        ``timeout_seconds`` bounds a single HTTP attempt, not the call: the SDK
+        retries, so wall-clock is roughly ``timeout × (max_retries + 1)`` plus
+        backoff between attempts. Callers that impose their own kill deadline
+        need this number, or they will kill the agent mid-retry and lose the
+        Trace instead of letting it fail cleanly.
+        """
+
+        attempts = self.max_retries + 1
+        backoff = 8.0 * self.max_retries
+        return self.timeout_seconds * attempts + backoff
 
     @property
     def client(self) -> Any:
@@ -225,6 +249,9 @@ class OpenAICompatibleModel:
             kwargs: dict[str, Any] = {
                 "api_key": client_api_key,
                 "timeout": self.timeout_seconds,
+                # Set explicitly: the SDK default is 2, which silently makes a
+                # call take up to three times ``timeout_seconds``.
+                "max_retries": self.max_retries,
                 "default_headers": {"User-Agent": "xi-agent/0.1.0"},
             }
             if self.base_url:
@@ -357,14 +384,10 @@ def _parse_arguments(value: Any) -> dict[str, Any]:
     raise TypeError("model tool arguments must be an object or JSON string")
 
 
-OpenAIModel = OpenAICompatibleModel
-
-
 __all__ = [
     "Model",
     "ModelResponse",
     "ToolCall",
     "ScriptedModel",
     "OpenAICompatibleModel",
-    "OpenAIModel",
 ]

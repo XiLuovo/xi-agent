@@ -147,12 +147,6 @@ def load_trace(path: str | Path) -> ReplayTrace:
     return ReplayTrace(source=source, events=tuple(events), summary=summary)
 
 
-def replay_trace(path: str | Path, *, max_text: int = 180) -> str:
-    """Load, validate, and render a trace in one read-only operation."""
-
-    return load_trace(path).render(max_text=max_text)
-
-
 def render_trace(trace: ReplayTrace, *, max_text: int = 180) -> str:
     """Render a compact timeline and derived run summary."""
 
@@ -721,6 +715,5 @@ __all__ = [
     "ReplaySummary",
     "ReplayTrace",
     "load_trace",
-    "replay_trace",
     "render_trace",
 ]

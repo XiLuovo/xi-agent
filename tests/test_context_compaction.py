@@ -55,6 +55,7 @@ def test_cli_recovers_from_flushed_compaction_without_replaying_tools(
             context_builder=SearchContextBuilder(max_instruction_chars=0),
             context_budget_chars=budget,
             max_steps=3,
+            mode="implement",
         )
         with pytest.raises(KeyboardInterrupt):
             runtime.run(source_task, interactive=False, continue_session=True)

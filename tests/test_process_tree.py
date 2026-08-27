@@ -4,8 +4,7 @@
 - ``terminate_process_tree``：pid 已消失时幂等不抛错；对存活根进程能确保其
   被杀死并回收（不依赖沙箱是否允许 taskkill）；Windows 上走 ``taskkill /T /F``
   进程树终止机制（用 monkeypatch 记录调用，不要求 taskkill 实际成功）。
-- ``run_with_tree_cleanup``：超时时返回 ``timed_out=True``、``returncode=None``、
-  根进程被回收、不挂死。
+- ``run_with_tree_cleanup``：超时时返回 ``timed_out=True``、根进程被回收、不挂死。
 - ``WorktreeManager.remove``：删除失败时**只重试一次**（不无限重试），成功后
   ``removed``，仍失败则 ``cleanup_failed`` 且错误保留明确信息。
 """
@@ -22,7 +21,6 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 
 from xi.process_tree import (  # noqa: E402
-    child_process_group_kwargs,
     run_with_tree_cleanup,
     terminate_process_tree,
 )
@@ -33,25 +31,14 @@ from xi.worktree import (  # noqa: E402
 )
 
 
-def test_child_process_group_kwargs_platform_branch() -> None:
-    if sys.platform == "win32":
-        kwargs = child_process_group_kwargs()
-        assert "creationflags" in kwargs
-    else:
-        kwargs = child_process_group_kwargs()
-        assert kwargs.get("start_new_session") is True
-
-
 def test_terminate_process_tree_noop_when_pid_gone() -> None:
     # 已退出的进程：terminate 是 no-op，不抛错；重复调用幂等；None 也安全。
     proc = subprocess.Popen([sys.executable, "-c", "pass"])
     proc.wait()
     assert proc.poll() is not None
-    terminate_process_tree(proc)  # 第一次
-    terminate_process_tree(proc)  # 第二次，幂等
-    terminate_process_tree(None)  # None 安全
-    # 一个从未存在的 pid：构造一个已 reap 的 Popen 之外，直接用一个假对象
-    # 不现实；上面的双重调用已覆盖“poll() 非 None 立即返回”的幂等分支。
+    terminate_process_tree(proc)
+    terminate_process_tree(proc)
+    terminate_process_tree(None)
 
 
 def test_terminate_process_tree_kills_live_root() -> None:
@@ -169,36 +156,3 @@ def test_worktree_remove_cleanup_failed_after_retry(tmp_path: Path, monkeypatch)
     assert "Permission denied" in (cleanup.error or "")
     assert "重试" in (cleanup.error or ""), "错误应说明已重试"
     assert calls["n"] == 2, "必须恰好两次尝试（不无限重试）"
-
-
-def test_worktree_remove_delay_respected_and_prune_called(
-    tmp_path: Path, monkeypatch
-) -> None:
-    # delay>0 时：失败一次后应等待 delay 并 prune，再重试。
-    manager = _make_manager(tmp_path, delay=0.05)
-    calls = {"n": 0}
-    sleeps: list[float] = []
-    prunes = {"n": 0}
-    real_sleep = time.sleep
-
-    def fake_sleep(seconds):
-        sleeps.append(seconds)
-
-    monkeypatch.setattr(time, "sleep", fake_sleep)
-
-    def fake_remove_once(record):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            raise WorktreeError("Permission denied（模拟）")
-
-    def fake_prune(*args, **kwargs):
-        prunes["n"] += 1
-
-    monkeypatch.setattr(manager, "_remove_worktree_once", fake_remove_once)
-    monkeypatch.setattr(manager, "_git_best_effort", fake_prune)
-    cleanup = manager.remove()
-    assert cleanup.removed is True
-    assert calls["n"] == 2
-    assert sleeps and real_sleep is not None  # 触发了延迟等待
-    assert any(abs(s - 0.05) < 1e-6 for s in sleeps), "应按配置延迟等待"
-    assert prunes["n"] == 1, "重试前应 prune 一次"

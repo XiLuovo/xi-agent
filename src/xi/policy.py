@@ -8,6 +8,8 @@ import re
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+from .capability import SIDE_EFFECT_TOOLS
+
 
 class Decision(str, Enum):
     ALLOW = "allow"
@@ -22,6 +24,11 @@ class PolicyContext:
     auto_approve: bool = False
     step: int = 0
     max_steps: int = 0
+    # Capability Gating v1 (spec 6.3): whether the current Run has already
+    # obtained side-effect capability. ``mode`` lets a policy distinguish
+    # interactive auto (ask) from forced-limit modes (always deny).
+    mode: str = "auto"
+    side_effects_authorized: bool = False
 
 
 @dataclass(slots=True)
@@ -90,6 +97,25 @@ class DefaultPolicy(Policy):
     ) -> PolicyDecision:
         if tool_name not in self.allowed_tools:
             return PolicyDecision(Decision.DENY, f"工具未在白名单中: {tool_name}", "tool_allowlist")
+        if context.mode == "answer" and tool_name in self.allowed_tools:
+            # Capability Gating v1 (spec 6.1): answer 不发送任何工作区工具
+            # 定义；即使模型手工构造了未暴露的工具调用，也必须在这里被
+            # 工具白名单拒绝，不能只依赖 Prompt 约束。
+            return PolicyDecision(
+                Decision.DENY,
+                f"answer 模式不暴露工作区工具，已拒绝: {tool_name}",
+                "tool_allowlist",
+            )
+        if tool_name in SIDE_EFFECT_TOOLS and not context.side_effects_authorized:
+            # Capability Gating v1 (spec 6.3): side-effect tools need an
+            # authorization decision before anything else runs. Interactive
+            # auto may ask the user; forced-limit modes (answer/plan) and
+            # headless runs are denied outright. Read-only tools never hit
+            # this gate, and after escalation the branch is skipped entirely.
+            reason = "工作区副作用尚未授权"
+            if context.interactive and context.mode == "auto":
+                return PolicyDecision(Decision.ASK, reason, "capability_gate")
+            return PolicyDecision(Decision.DENY, reason, "capability_gate")
         path_decision = self._check_paths(tool_name, arguments, context.workspace)
         if path_decision is not None:
             return path_decision

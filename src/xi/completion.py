@@ -124,13 +124,6 @@ class PatchReviewEvidence:
         }
 
 
-class PatchReviewProvider(Protocol):
-    """Small seam for a final workspace review."""
-
-    def review(self) -> PatchReviewEvidence:
-        ...
-
-
 class WorkspacePatchReviewer:
     """Compare an initial workspace snapshot with its final state.
 
@@ -343,7 +336,11 @@ class PermissiveCompletionContract:
 
 
 class EvidenceCompletionContract:
-    """Backward-compatible contract requiring edits and commands."""
+    """Require a successful edit and/or named commands before completion.
+
+    Commands must succeed *after* the last successful file change, so a stale
+    pre-edit test run cannot satisfy the contract.
+    """
 
     name = "evidence"
     patch_review_required = False

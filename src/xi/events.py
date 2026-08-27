@@ -91,13 +91,6 @@ class Event:
         return cls(**{key: item for key, item in data.items() if key in allowed})
 
 
-class EventCollection(list[Event]):
-    """List-like event view that also supports the legacy ``events()`` call."""
-
-    def __call__(self) -> list[Event]:
-        return list(self)
-
-
 class SessionStore(Protocol):
     """Small seam for durable or in-memory event storage."""
 
@@ -122,11 +115,8 @@ class MemorySessionStore:
         self._events.append(event)
 
     @property
-    def events(self) -> EventCollection:
-        return EventCollection(self._events)
-
-    def read_events(self) -> EventCollection:
-        return self.events
+    def events(self) -> list[Event]:
+        return list(self._events)
 
     def close(self) -> None:
         return None
@@ -168,21 +158,18 @@ class JsonlSessionStore:
             self._on_append(event)
 
     @property
-    def events(self) -> EventCollection:
+    def events(self) -> list[Event]:
         if not self._closed:
             self._handle.flush()
         if not self.path.exists():
-            return EventCollection()
-        result: EventCollection = EventCollection()
+            return []
+        result: list[Event] = []
         with self.path.open("r", encoding="utf-8") as handle:
             for line in handle:
                 line = line.strip()
                 if line:
                     result.append(Event.from_dict(json.loads(line)))
         return result
-
-    def read_events(self) -> EventCollection:
-        return self.events
 
     def close(self) -> None:
         if not self._closed:
@@ -196,18 +183,11 @@ class JsonlSessionStore:
         self.close()
 
 
-JsonlStore = JsonlSessionStore
-MemoryStore = MemorySessionStore
-
-
 __all__ = [
     "EVENT_SCHEMA_VERSION",
     "LEGACY_EVENT_SCHEMA_VERSION",
     "Event",
-    "EventCollection",
     "SessionStore",
     "MemorySessionStore",
     "JsonlSessionStore",
-    "JsonlStore",
-    "MemoryStore",
 ]

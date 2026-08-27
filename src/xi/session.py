@@ -13,15 +13,7 @@ import json
 from pathlib import Path
 from typing import Any, Literal, Mapping
 
-from .events import (
-    Event,
-    EventCollection,
-    JsonlSessionStore,
-    JsonlStore,
-    MemorySessionStore,
-    MemoryStore,
-    SessionStore,
-)
+from .events import Event
 from .replay import ReplayError, load_trace
 
 
@@ -489,13 +481,6 @@ def _completion_feedback(value: Any) -> str:
 
 
 __all__ = [
-    "Event",
-    "EventCollection",
-    "SessionStore",
-    "MemorySessionStore",
-    "JsonlSessionStore",
-    "MemoryStore",
-    "JsonlStore",
     "RecoveryPoint",
     "SessionProjection",
     "SessionProjectionError",

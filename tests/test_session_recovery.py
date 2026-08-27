@@ -50,6 +50,7 @@ def test_cli_recovers_safe_incomplete_run_without_replaying_completed_patch(
             ),
             workspace=tmp_path,
             session_store=store,
+            mode="implement",
         )
         with pytest.raises(KeyboardInterrupt):
             runtime.run(

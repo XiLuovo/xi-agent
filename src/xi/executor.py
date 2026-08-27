@@ -112,37 +112,26 @@ class RestrictedLocalExecutor:
         workspace: str | Path,
         *,
         limits: ExecutionLimits | None = None,
-        max_output_chars: int | None = None,
-        max_file_bytes: int | None = None,
         command_timeout_seconds: float | None = None,
     ) -> None:
         root = Path(workspace).expanduser().resolve()
         if not root.exists() or not root.is_dir():
             raise ValueError(f"工作区不是目录: {root}")
         self.workspace = root
-        base_limits = limits or ExecutionLimits()
+        base = limits or ExecutionLimits()
+        timeout = (
+            base.command_timeout_seconds
+            if command_timeout_seconds is None
+            else command_timeout_seconds
+        )
         try:
+            # Floors, not preferences: a zero output budget or a sub-tick
+            # timeout would make every command fail for reasons unrelated to
+            # the command itself.
             self.limits = ExecutionLimits(
-                max_output_chars=max(
-                    int(
-                        max_output_chars
-                        if max_output_chars is not None
-                        else base_limits.max_output_chars
-                    ),
-                    256,
-                ),
-                max_file_bytes=max(
-                    int(max_file_bytes if max_file_bytes is not None else base_limits.max_file_bytes),
-                    1,
-                ),
-                command_timeout_seconds=max(
-                    float(
-                        command_timeout_seconds
-                        if command_timeout_seconds is not None
-                        else base_limits.command_timeout_seconds
-                    ),
-                    0.1,
-                ),
+                max_output_chars=max(int(base.max_output_chars), 256),
+                max_file_bytes=max(int(base.max_file_bytes), 1),
+                command_timeout_seconds=max(float(timeout), 0.1),
             )
         except (TypeError, ValueError) as exc:
             raise ValueError("执行限制必须是有效的正数") from exc
@@ -417,13 +406,7 @@ class RestrictedLocalExecutor:
             executable=executable,
         )
         if timed_out:
-            partial_stdout = completed.stdout or ""
-            partial_stderr = completed.stderr or ""
-            if isinstance(partial_stdout, bytes):
-                partial_stdout = partial_stdout.decode("utf-8", errors="replace")
-            if isinstance(partial_stderr, bytes):
-                partial_stderr = partial_stderr.decode("utf-8", errors="replace")
-            partial = str(partial_stdout) + str(partial_stderr)
+            partial = _combined_output(completed.stdout, completed.stderr)
             output, truncated = _limit_text(partial, self.limits.max_output_chars)
             return ToolResult(
                 output=f"命令超时（{timeout:g}s）\n{output}",
@@ -431,11 +414,7 @@ class RestrictedLocalExecutor:
                 metadata={"timeout": True, "truncated": truncated},
                 error="command timeout",
             )
-        stdout = completed.stdout or ""
-        stderr = completed.stderr or ""
-        combined = stdout
-        if stderr:
-            combined = f"{combined}\n[stderr]\n{stderr}" if combined else f"[stderr]\n{stderr}"
+        combined = _combined_output(completed.stdout, completed.stderr)
         output, truncated = _limit_text(combined, self.limits.max_output_chars)
         return ToolResult(
             output=output or "(命令无输出)",
@@ -470,9 +449,6 @@ class DryRunExecutor:
                 metadata={"dry_run": True, "arguments": copied},
             )
         return ToolResult(output=f"未知工具: {tool_name}", success=False)
-
-
-LocalExecutor = RestrictedLocalExecutor
 
 
 def _positive_int(value: Any, *, default: int | None) -> int | None:
@@ -643,12 +619,19 @@ def _as_text(value: str | bytes | None) -> str:
     return str(value)
 
 
-def _timeout_output(exc: subprocess.TimeoutExpired) -> str:
-    stdout = _as_text(exc.stdout)
-    stderr = _as_text(exc.stderr)
-    if stderr:
-        return f"{stdout}\n[stderr]\n{stderr}" if stdout else f"[stderr]\n{stderr}"
-    return stdout
+def _combined_output(stdout: str | bytes | None, stderr: str | bytes | None) -> str:
+    """Merge the two streams, keeping stderr attributable.
+
+    The ``[stderr]`` marker is what lets a model tell a failure message apart
+    from program output, so every path that reports a command's result uses
+    this one rule -- success, non-zero exit, and timeout alike.
+    """
+
+    out = _as_text(stdout)
+    err = _as_text(stderr)
+    if not err:
+        return out
+    return f"{out}\n[stderr]\n{err}" if out else f"[stderr]\n{err}"
 
 
 class DockerExecutor(RestrictedLocalExecutor):
@@ -675,8 +658,6 @@ class DockerExecutor(RestrictedLocalExecutor):
         image: str | None = None,
         docker_binary: str = "docker",
         limits: ExecutionLimits | None = None,
-        max_output_chars: int | None = None,
-        max_file_bytes: int | None = None,
         command_timeout_seconds: float | None = None,
         network_disabled: bool = True,
         read_only_root: bool = True,
@@ -685,8 +666,6 @@ class DockerExecutor(RestrictedLocalExecutor):
         super().__init__(
             workspace,
             limits=limits,
-            max_output_chars=max_output_chars,
-            max_file_bytes=max_file_bytes,
             command_timeout_seconds=command_timeout_seconds,
         )
         normalized_image = str(
@@ -818,7 +797,7 @@ class DockerExecutor(RestrictedLocalExecutor):
             # 进程树已被 run_with_tree_cleanup 终止；再强制移除容器，避免
             # 超时后容器继续占用工作区挂载。
             cleaned = self._remove_container(container_name, environment)
-            partial = _timeout_output(completed)
+            partial = _combined_output(completed.stdout, completed.stderr)
             output, truncated = _limit_text(partial, self.limits.max_output_chars)
             return ToolResult(
                 output=f"Docker 命令超时（{timeout:g}s）\n{output}" if output else f"Docker 命令超时（{timeout:g}s）",
@@ -833,11 +812,7 @@ class DockerExecutor(RestrictedLocalExecutor):
                 ),
             )
 
-        stdout = _as_text(completed.stdout)
-        stderr = _as_text(completed.stderr)
-        combined = stdout
-        if stderr:
-            combined = f"{combined}\n[stderr]\n{stderr}" if combined else f"[stderr]\n{stderr}"
+        combined = _combined_output(completed.stdout, completed.stderr)
         output, truncated = _limit_text(combined, self.limits.max_output_chars)
         return ToolResult(
             output=output or "(命令无输出)",
@@ -950,7 +925,6 @@ __all__ = [
     "WorkspaceViolation",
     "RestrictedLocalExecutor",
     "DockerExecutor",
-    "LocalExecutor",
     "DryRunExecutor",
     "VerificationExecutor",
     "ToolResultVerificationExecutor",

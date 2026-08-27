@@ -74,7 +74,12 @@ from .completion import (
     VerificationSpec,
     WorkspacePatchReviewer,
 )
-from .context import RepoMapContextBuilder, SearchContextBuilder
+from .context import (
+    ContextBuilder,
+    RepoGraphContextBuilder,
+    RepoMapContextBuilder,
+    SearchContextBuilder,
+)
 from .events import Event, JsonlSessionStore
 from .executor import DockerExecutor, DryRunExecutor, RestrictedLocalExecutor
 from .executor import ToolResultVerificationExecutor
@@ -148,14 +153,26 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--api-key", help="API key；也可使用 XI_API_KEY/OPENAI_API_KEY")
     parser.add_argument(
         "--context-strategy",
-        choices=("search", "repo-map"),
+        choices=("search", "repo-map", "repo-graph"),
         default="search",
-        help="上下文策略：search 按需搜索；repo-map 预先提供受限仓库地图",
+        help=(
+            "上下文策略：search 按需搜索；repo-map 预先提供受限仓库地图；"
+            "repo-graph 在地图基础上按 Python 依赖关系与任务相关性排序"
+        ),
     )
     parser.add_argument(
         "--context-budget-chars",
         type=int,
         help="显式启用上下文压缩的字符预算；默认关闭（不是 token 计数）",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("auto", "answer", "plan", "implement"),
+        default="auto",
+        help=(
+            "任务能力模式：auto 为只读优先（交互可确认升级，Headless 拒绝副作用）；"
+            "answer/plan 强制限制；implement 显式预授权修改和命令执行。默认 auto"
+        ),
     )
     parser.add_argument("--max-steps", type=int, default=20)
     parser.add_argument(
@@ -164,7 +181,23 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="运行时长上限（秒）；默认交互模式 1800，headless 300",
     )
-    parser.add_argument("--model-timeout", type=float, default=60.0)
+    # default=None so the XI_MODEL_TIMEOUT fallback in models.py is reachable;
+    # a concrete default here would silently shadow the environment variable.
+    parser.add_argument(
+        "--model-timeout",
+        type=float,
+        default=None,
+        help="单次模型请求超时（秒）；默认 XI_MODEL_TIMEOUT 或 60",
+    )
+    parser.add_argument(
+        "--model-max-retries",
+        type=int,
+        default=None,
+        help=(
+            "单次模型请求的重试次数；默认 XI_MODEL_MAX_RETRIES 或 2。"
+            "一次调用的最坏时长约为 超时 ×（重试次数 + 1）加退避"
+        ),
+    )
     parser.add_argument("--command-timeout", type=float, default=30.0)
     parser.add_argument(
         "--executor",
@@ -433,11 +466,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             executor=executor,
             policy=DefaultPolicy(allowed_commands=args.allow_command),
             session_store=store,
-            context_builder=(
-                RepoMapContextBuilder()
-                if context_strategy == "repo-map"
-                else SearchContextBuilder()
-            ),
+            context_builder=_build_context_builder(context_strategy),
             completion_contract=completion_contract,
             max_steps=args.max_steps,
             max_duration_seconds=(
@@ -457,6 +486,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             no_progress_step_budget=args.no_progress_step_budget,
             repeated_tool_failure_budget=args.repeated_tool_failure_budget,
             empty_reply_retry_budget=args.empty_reply_retry_budget,
+            mode=args.mode,
         )
         if session_action == "resume" and projection is not None:
             runtime.restore_session(projection)
@@ -649,7 +679,23 @@ def _build_model(args: argparse.Namespace):
         base_url=args.base_url,
         api_key=args.api_key,
         timeout_seconds=args.model_timeout,
+        max_retries=args.model_max_retries,
     )
+
+
+def _build_context_builder(strategy: str) -> ContextBuilder:
+    """Map the strategy name to a builder.
+
+    All three strategies share the same Runtime, tools and Policy; only the
+    pre-model context differs, which is what makes them comparable in the
+    benchmark.
+    """
+
+    if strategy == "repo-graph":
+        return RepoGraphContextBuilder()
+    if strategy == "repo-map":
+        return RepoMapContextBuilder()
+    return SearchContextBuilder()
 
 
 def _build_executor(args: argparse.Namespace, workspace: Path) -> ToolExecutor:
@@ -762,8 +808,13 @@ def _interactive_loop(runtime: AgentRuntime, trace_path: Path) -> int:
             _console.print("已清除当前对话上下文。")
             continue
         result = runtime.run(task, interactive=True, continue_session=True)
-        style = "green" if result.success else "red"
-        _console.print(Panel(Text(result.text), title="Xi", border_style=style))
+        # 最终回答直接输出纯文本：Panel 的边框字符（│、┌ 等）会被终端选区
+        # 一起复制，粘贴出去会污染答案。成功/失败只用颜色区分，颜色不会
+        # 进入剪贴板。
+        _console.print()
+        _console.print(
+            Text(result.text, style=None if result.success else "red"),
+        )
 
 
 __all__ = ["build_parser", "main"]

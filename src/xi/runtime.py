@@ -21,6 +21,16 @@ from .completion import (
     VerificationSpec,
     evidence_from_executions,
 )
+from .capability import (
+    AUTHORIZATION_USER_APPROVAL,
+    WORKSPACE_MUTATION,
+    RunCapability,
+    TaskMode,
+    answer_tool_feedback,
+    capability_deny_feedback,
+    normalize_mode,
+    tool_filter_for_mode,
+)
 from .compaction import (
     CompactionError,
     ContextCompactor,
@@ -96,11 +106,18 @@ class AgentRuntime:
         no_progress_step_budget: int | None = None,
         repeated_tool_failure_budget: int | None = None,
         empty_reply_retry_budget: int = 2,
+        mode: str = "auto",
     ) -> None:
         self.model = model
         self.workspace = Path(workspace).expanduser().resolve()
         if not self.workspace.exists() or not self.workspace.is_dir():
             raise ValueError(f"工作区不是目录: {self.workspace}")
+        # Capability Gating v1: the mode only sets the per-Run capability
+        # starting point. auto re-derives readonly per Run; implement explicitly
+        # pre-authorizes side effects for each Run (spec 5.1 / 6.2), and the
+        # Run mode is always re-derived at ``run()`` start, so Resume/Fork never
+        # silently inherit a previous escalation (v1 resets per Run by design).
+        self.mode = normalize_mode(mode)
         if tools is None:
             self.tools = default_tools()
         elif isinstance(tools, ToolRegistry):
@@ -126,59 +143,35 @@ class AgentRuntime:
         self.auto_approve = auto_approve
         self.approval_callback = approval_callback
         self.max_observation_chars = max(int(max_observation_chars), 256)
-        if context_budget_chars is not None:
-            if isinstance(context_budget_chars, bool):
-                raise ValueError("context_budget_chars 必须是正整数")
-            try:
-                configured_budget = int(context_budget_chars)
-            except (TypeError, ValueError) as exc:
-                raise ValueError("context_budget_chars 必须是正整数") from exc
-            if configured_budget <= 0:
-                raise ValueError("context_budget_chars 必须是正整数")
-            self.context_budget_chars: int | None = configured_budget
-        else:
-            self.context_budget_chars = None
+        self.context_budget_chars = _budget(
+            context_budget_chars, "context_budget_chars", minimum=1, allow_none=True
+        )
         self.compactor = compactor if compactor is not None else DeterministicCompactor()
         self.workspace_metadata = _json_safe(dict(workspace_metadata or {}))
-        if isinstance(completion_rejection_budget, bool) or int(completion_rejection_budget) < 1:
-            raise ValueError("completion_rejection_budget 必须是正整数")
-        if isinstance(repeated_failure_budget, bool) or int(repeated_failure_budget) < 1:
-            raise ValueError("repeated_failure_budget 必须是正整数")
-        self.completion_rejection_budget = int(completion_rejection_budget)
-        self.repeated_failure_budget = int(repeated_failure_budget)
-        if no_progress_step_budget is not None and (
-            isinstance(no_progress_step_budget, bool) or int(no_progress_step_budget) < 1
-        ):
-            raise ValueError("no_progress_step_budget 必须是正整数或 None")
-        if repeated_tool_failure_budget is not None and (
-            isinstance(repeated_tool_failure_budget, bool)
-            or int(repeated_tool_failure_budget) < 1
-        ):
-            raise ValueError("repeated_tool_failure_budget 必须是正整数或 None")
-        if (
-            isinstance(empty_reply_retry_budget, bool)
-            or int(empty_reply_retry_budget) < 0
-        ):
-            raise ValueError("empty_reply_retry_budget 必须是非负整数")
-        self.no_progress_step_budget = (
-            int(no_progress_step_budget) if no_progress_step_budget is not None else None
+        self.completion_rejection_budget = _budget(
+            completion_rejection_budget, "completion_rejection_budget", minimum=1
         )
-        self.repeated_tool_failure_budget = (
-            int(repeated_tool_failure_budget)
-            if repeated_tool_failure_budget is not None
-            else None
+        self.repeated_failure_budget = _budget(
+            repeated_failure_budget, "repeated_failure_budget", minimum=1
         )
-        self.empty_reply_retry_budget = int(empty_reply_retry_budget)
+        self.no_progress_step_budget = _budget(
+            no_progress_step_budget, "no_progress_step_budget", minimum=1, allow_none=True
+        )
+        self.repeated_tool_failure_budget = _budget(
+            repeated_tool_failure_budget,
+            "repeated_tool_failure_budget",
+            minimum=1,
+            allow_none=True,
+        )
+        self.empty_reply_retry_budget = _budget(
+            empty_reply_retry_budget, "empty_reply_retry_budget", minimum=0
+        )
         self.verification_executor = verification_executor or ToolResultVerificationExecutor(
-            actual_executor=_executor_name(self.executor),
+            actual_executor=_adapter_name(self.executor),
             requested_image=getattr(self.executor, "image", None),
             fallback=False,
         )
-        self.patch_reviewer = (
-            patch_reviewer
-            if patch_reviewer is not None
-            else None
-        )
+        self.patch_reviewer = patch_reviewer
         self._worktree_created_emitted = False
         self._conversation: list[dict[str, Any]] = []
         self._session_id = session_id or uuid4().hex
@@ -292,8 +285,21 @@ class AgentRuntime:
         # Every user turn is a distinct Run. Resume/Recovery reuse the Session
         # identity and prior event; the first Fork Run starts a new causal root.
         run_id = uuid4().hex
+        run_capability = RunCapability.start(self.mode)
         session_parent_id = self._session_parent_id if is_session_run else None
         run_events: list[Event] = []
+        visible_tool_filter = tool_filter_for_mode(run_capability.mode, is_interactive)
+
+        def visible_definitions() -> list[Mapping[str, Any]]:
+            definitions = self.tools.definitions()
+            if visible_tool_filter is None:
+                return definitions
+            return [
+                definition
+                for definition in definitions
+                if definition.get("function", {}).get("name") in visible_tool_filter
+            ]
+
         started_at = time.monotonic()
         paused_seconds = 0.0
 
@@ -316,8 +322,8 @@ class AgentRuntime:
             run_events.append(event)
             return event
 
-        context_strategy = _context_strategy_name(self.context_builder)
-        completion_contract_name = _completion_contract_name(self.completion_contract)
+        context_strategy = _adapter_name(self.context_builder, attribute="strategy")
+        completion_contract_name = _adapter_name(self.completion_contract)
         context_error: Exception | None = None
         try:
             if continue_session and self._conversation:
@@ -339,7 +345,7 @@ class AgentRuntime:
         started_payload: dict[str, Any] = {
             "task": task,
             "workspace": str(self.workspace),
-            "executor": _executor_name(self.executor),
+            "executor": _adapter_name(self.executor),
             "interactive": is_interactive,
             "max_steps": self.max_steps,
             "context_strategy": context_strategy,
@@ -353,6 +359,12 @@ class AgentRuntime:
         started_payload["verification_environment"] = _verification_executor_metadata(
             self.verification_executor
         )
+        started_payload.update(_model_budget_metadata(self.model))
+        map_selection = _context_map_selection(self.context_builder)
+        if map_selection is not None:
+            started_payload["map_selection"] = map_selection
+        # Capability Gating v1 trace contract (spec section 8).
+        started_payload.update(run_capability.snapshot())
         if self.no_progress_step_budget is not None:
             started_payload["no_progress_step_budget"] = self.no_progress_step_budget
         if self.repeated_tool_failure_budget is not None:
@@ -401,7 +413,7 @@ class AgentRuntime:
 
         try:
             messages.append({"role": "user", "content": task})
-            tool_definitions = self.tools.definitions()
+            tool_definitions = visible_definitions()
             final_text = ""
             total_usage: dict[str, Any] = {}
             execution_evidence: list[ToolExecutionEvidence] = []
@@ -551,7 +563,7 @@ class AgentRuntime:
                             try:
                                 retried = self.model.complete(
                                     messages,
-                                    self.tools.definitions(),
+                                    visible_definitions(),
                                 )
                                 retried = ModelResponse.from_value(retried)
                             except Exception as exc:
@@ -748,6 +760,8 @@ class AgentRuntime:
                         auto_approve=self.auto_approve,
                         step=step,
                         max_steps=self.max_steps,
+                        mode=run_capability.mode.value,
+                        side_effects_authorized=run_capability.side_effects_authorized,
                     )
                     decision = self.policy.decide(call.name, call.arguments, context)
                     policy_event = emit(
@@ -761,6 +775,26 @@ class AgentRuntime:
                         },
                         parent_id=proposal.event_id,
                     )
+                    # Capability Gating v1 (spec 4.3 / 8): the first
+                    # side-effect call under an un-escalated Run stops at the
+                    # gate. The structured decision is recorded before the
+                    # approval flow so the trace shows who was asked and why.
+                    capability_gated = decision.rule == "capability_gate"
+                    if capability_gated:
+                        emit(
+                            "capability_escalation_requested",
+                            {
+                                "tool": call.name,
+                                "capability": WORKSPACE_MUTATION,
+                                "decision": (
+                                    "ask"
+                                    if decision.decision is Decision.ASK
+                                    else "deny"
+                                ),
+                                "source": "runtime_gate",
+                            },
+                            parent_id=policy_event.event_id,
+                        )
                     if decision.decision is Decision.ASK:
                         emit(
                             "approval_requested",
@@ -780,6 +814,20 @@ class AgentRuntime:
                                 paused_seconds += time.monotonic() - approval_wait_started
                         if approved:
                             approval_reason = "人工确认通过"
+                            # Capability Gating v1 (spec 4.3): one explicit
+                            # confirmation unlocks side effects for the
+                            # remainder of this Run only. Later calls skip the
+                            # gate but still pass ordinary Policy checks.
+                            run_capability.escalate(AUTHORIZATION_USER_APPROVAL)
+                            emit(
+                                "capability_escalated",
+                                {
+                                    "capability": WORKSPACE_MUTATION,
+                                    "source": AUTHORIZATION_USER_APPROVAL,
+                                    "run_scoped": True,
+                                },
+                                parent_id=policy_event.event_id,
+                            )
                         elif approval_error:
                             approval_reason = f"确认流程失败: {approval_error}"
                         else:
@@ -801,8 +849,30 @@ class AgentRuntime:
                             parent_id=policy_event.event_id,
                         )
                     if decision.decision is Decision.DENY:
+                        # Capability Gating v1 (spec 6.4): the model must
+                        # receive actionable feedback that says the side
+                        # effect was NOT performed and what to do next; the
+                        # structured trace keeps the original policy reason.
+                        deny_output = decision.reason
+                        if capability_gated:
+                            deny_output = capability_deny_feedback(call.name)
+                            emit(
+                                "capability_escalation_denied",
+                                {
+                                    "tool": call.name,
+                                    "capability": WORKSPACE_MUTATION,
+                                    "reason": decision.reason,
+                                    "interactive": is_interactive,
+                                },
+                                parent_id=policy_event.event_id,
+                            )
+                        elif (
+                            run_capability.mode is TaskMode.ANSWER
+                            and decision.rule == "tool_allowlist"
+                        ):
+                            deny_output = answer_tool_feedback(call.name)
                         result = ToolResult(
-                            output=decision.reason,
+                            output=deny_output,
                             success=False,
                             error=decision.reason,
                             metadata={"policy": "deny", "rule": decision.rule},
@@ -1048,8 +1118,6 @@ class AgentRuntime:
             patch_review=patch_review,
         )
 
-    run_task = run
-
 
 def _assistant_message(response: ModelResponse) -> dict[str, Any]:
     message: dict[str, Any] = {"role": "assistant", "content": response.text or ""}
@@ -1098,6 +1166,37 @@ def _normalize_tool_result(value: Any) -> ToolResult:
     return ToolResult(output=str(value))
 
 
+def _budget(
+    value: Any,
+    name: str,
+    *,
+    minimum: int,
+    allow_none: bool = False,
+) -> int | None:
+    """Validate one loop-budget argument.
+
+    ``bool`` is rejected explicitly: ``int(True)`` is 1, so a caller passing a
+    flag by mistake would silently get a budget of 1 rather than an error.
+    """
+
+    if value is None:
+        if allow_none:
+            return None
+        raise ValueError(f"{name} 不能为 None")
+    expected = "非负整数" if minimum == 0 else "正整数"
+    if allow_none:
+        expected += "或 None"
+    if isinstance(value, bool):
+        raise ValueError(f"{name} 必须是{expected}")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} 必须是{expected}") from exc
+    if parsed < minimum:
+        raise ValueError(f"{name} 必须是{expected}")
+    return parsed
+
+
 def _clip(value: Any, limit: int) -> str:
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
     if limit <= 0 or len(text) <= limit:
@@ -1140,44 +1239,54 @@ def _messages_fingerprint(messages: Sequence[Mapping[str, Any]]) -> str:
 
 
 def _merge_usage(total: dict[str, Any], current: Mapping[str, Any]) -> None:
+    """Accumulate numeric usage counters; anything else takes the latest value.
+
+    ``bool`` is excluded from the numeric case so a flag is replaced rather
+    than summed into a meaningless count.
+    """
+
     for key, value in current.items():
         previous = total.get(key)
-        if (
+        numeric = (
             isinstance(previous, (int, float))
             and not isinstance(previous, bool)
             and isinstance(value, (int, float))
             and not isinstance(value, bool)
-        ):
-            total[key] = previous + value
-        elif previous is None:
-            total[key] = value
-        else:
-            total[key] = value
+        )
+        total[key] = previous + value if numeric else value
 
 
 def _default_trace_path(workspace: Path) -> Path:
     return workspace / ".xi" / "traces" / f"{uuid4().hex}.jsonl"
 
 
-def _context_strategy_name(builder: ContextBuilder) -> str:
-    strategy = getattr(builder, "strategy", None)
-    if isinstance(strategy, str) and strategy.strip():
-        return strategy.strip()
-    return type(builder).__name__
+def _context_map_selection(builder: ContextBuilder) -> dict[str, Any] | None:
+    """Read the builder's audit record, when it keeps one.
+
+    Only the ranked strategy exposes this; the record holds decision metadata
+    (ranks, budget use, degradation) rather than the map text, which the Trace
+    already stores inside ``model_requested.messages``.
+    """
+
+    selection = getattr(builder, "last_selection", None)
+    to_dict = getattr(selection, "to_dict", None)
+    if not callable(to_dict):
+        return None
+    payload = to_dict()
+    return payload if isinstance(payload, dict) else None
 
 
-def _completion_contract_name(contract: CompletionContract) -> str:
-    name = getattr(contract, "name", None)
-    if isinstance(name, str) and name.strip():
-        return name.strip()
-    return type(contract).__name__
+def _adapter_name(adapter: Any, *, attribute: str = "name") -> str:
+    """Trace-facing name for a swapped-in adapter.
 
+    Falls back to the class name so a third-party adapter that declares no
+    name still appears in the Trace as something identifiable.
+    """
 
-def _executor_name(executor: ToolExecutor) -> str:
-    name = getattr(executor, "name", None)
-    if isinstance(name, str) and name.strip():
-        return name.strip()
-    return type(executor).__name__
+    declared = getattr(adapter, attribute, None)
+    if isinstance(declared, str) and declared.strip():
+        return declared.strip()
+    return type(adapter).__name__
 
 
 def _verification_spec(contract: CompletionContract) -> VerificationSpec | None:
@@ -1201,6 +1310,27 @@ def _completion_contract_metadata(contract: CompletionContract) -> dict[str, Any
             "allow_unverified": spec.allow_unverified,
         }
     return result
+
+
+def _model_budget_metadata(model: Model) -> dict[str, Any]:
+    """Record the model's timing budget, when the adapter exposes one.
+
+    Without this a Trace cannot explain why a run took three times the
+    configured timeout: the retry count is invisible after the fact. Scripted
+    and other adapters have no budget, so the keys are simply absent.
+    """
+
+    budget: dict[str, Any] = {}
+    timeout = getattr(model, "timeout_seconds", None)
+    if isinstance(timeout, (int, float)) and not isinstance(timeout, bool):
+        budget["model_timeout_seconds"] = float(timeout)
+    retries = getattr(model, "max_retries", None)
+    if isinstance(retries, int) and not isinstance(retries, bool):
+        budget["model_max_retries"] = retries
+    worst = getattr(model, "worst_case_seconds", None)
+    if isinstance(worst, (int, float)) and not isinstance(worst, bool):
+        budget["model_worst_case_seconds"] = round(float(worst), 1)
+    return budget
 
 
 def _verification_executor_metadata(executor: VerificationExecutor) -> dict[str, Any]:
