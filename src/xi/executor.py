@@ -118,6 +118,7 @@ class RestrictedLocalExecutor:
         if not root.exists() or not root.is_dir():
             raise ValueError(f"工作区不是目录: {root}")
         self.workspace = root
+        self.context_artifact_sink = None
         base = limits or ExecutionLimits()
         timeout = (
             base.command_timeout_seconds
@@ -135,6 +136,20 @@ class RestrictedLocalExecutor:
             )
         except (TypeError, ValueError) as exc:
             raise ValueError("执行限制必须是有效的正数") from exc
+
+    def _preview(self, text: str, *, upstream_truncated: bool = False):
+        artifact = {}
+        if self.context_artifact_sink is not None:
+            from .context_artifacts import redact_data
+
+            text = str(redact_data(text))
+            artifact = {
+                "context_artifact": self.context_artifact_sink(
+                    text, upstream_truncated=upstream_truncated
+                )
+            }
+        output, truncated = _limit_text(text, self.limits.max_output_chars)
+        return output, truncated, artifact
 
     def execute(self, tool_name: str, arguments: Mapping[str, Any]) -> ToolResult:
         try:
@@ -193,10 +208,10 @@ class RestrictedLocalExecutor:
             lines = text.splitlines(keepends=True)
             selected = lines[start - 1 : end]
             text = "".join(selected)
-        limited, truncated = _limit_text(text, self.limits.max_output_chars)
+        limited, truncated, artifact = self._preview(text)
         return ToolResult(
             output=limited,
-            metadata={"path": self.relative_path(path), "truncated": truncated},
+            metadata={**artifact, "path": self.relative_path(path), "truncated": truncated},
         )
 
     def _search_code(self, arguments: Mapping[str, Any]) -> ToolResult:
@@ -236,10 +251,12 @@ class RestrictedLocalExecutor:
                 break
         if not matches:
             return ToolResult(output="没有找到匹配项", metadata={"matches": 0})
-        output, truncated = _limit_text("\n".join(matches), self.limits.max_output_chars)
+        output, truncated, artifact = self._preview(
+            "\n".join(matches), upstream_truncated=len(matches) >= max_results
+        )
         return ToolResult(
             output=output,
-            metadata={"matches": len(matches), "truncated": truncated},
+            metadata={**artifact, "matches": len(matches), "truncated": truncated},
         )
 
     def _iter_text_files(self, root: Path):
@@ -407,19 +424,20 @@ class RestrictedLocalExecutor:
         )
         if timed_out:
             partial = _combined_output(completed.stdout, completed.stderr)
-            output, truncated = _limit_text(partial, self.limits.max_output_chars)
+            output, truncated, artifact = self._preview(partial, upstream_truncated=True)
             return ToolResult(
                 output=f"命令超时（{timeout:g}s）\n{output}",
                 success=False,
-                metadata={"timeout": True, "truncated": truncated},
+                metadata={**artifact, "timeout": True, "truncated": truncated},
                 error="command timeout",
             )
         combined = _combined_output(completed.stdout, completed.stderr)
-        output, truncated = _limit_text(combined, self.limits.max_output_chars)
+        output, truncated, artifact = self._preview(combined)
         return ToolResult(
             output=output or "(命令无输出)",
             success=completed.returncode == 0,
             metadata={
+                **artifact,
                 "exit_code": completed.returncode,
                 "cwd": self.relative_path(cwd),
                 "truncated": truncated,
@@ -437,6 +455,14 @@ class DryRunExecutor:
         self._reader = RestrictedLocalExecutor(workspace, limits=limits)
         self.workspace = self._reader.workspace
         self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    @property
+    def context_artifact_sink(self):
+        return self._reader.context_artifact_sink
+
+    @context_artifact_sink.setter
+    def context_artifact_sink(self, value):
+        self._reader.context_artifact_sink = value
 
     def execute(self, tool_name: str, arguments: Mapping[str, Any]) -> ToolResult:
         copied = dict(arguments)
@@ -798,7 +824,7 @@ class DockerExecutor(RestrictedLocalExecutor):
             # 超时后容器继续占用工作区挂载。
             cleaned = self._remove_container(container_name, environment)
             partial = _combined_output(completed.stdout, completed.stderr)
-            output, truncated = _limit_text(partial, self.limits.max_output_chars)
+            output, truncated, artifact = self._preview(partial, upstream_truncated=True)
             return ToolResult(
                 output=f"Docker 命令超时（{timeout:g}s）\n{output}" if output else f"Docker 命令超时（{timeout:g}s）",
                 success=False,
@@ -809,11 +835,12 @@ class DockerExecutor(RestrictedLocalExecutor):
                     timeout=True,
                     container_cleanup=cleaned,
                     truncated=truncated,
+                    **artifact,
                 ),
             )
 
         combined = _combined_output(completed.stdout, completed.stderr)
-        output, truncated = _limit_text(combined, self.limits.max_output_chars)
+        output, truncated, artifact = self._preview(combined)
         return ToolResult(
             output=output or "(命令无输出)",
             success=completed.returncode == 0,
@@ -823,6 +850,7 @@ class DockerExecutor(RestrictedLocalExecutor):
                 cwd=relative_cwd,
                 exit_code=completed.returncode,
                 truncated=truncated,
+                **artifact,
             ),
         )
 
