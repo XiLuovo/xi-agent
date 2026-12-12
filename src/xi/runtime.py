@@ -387,8 +387,11 @@ class AgentRuntime:
             self.workspace_metadata.get("workspace_mode") == "worktree"
             and not self._worktree_created_emitted
         ):
+            lifecycle_event_type = self.workspace_metadata.get("workspace_event_type")
+            if lifecycle_event_type not in {"worktree_created", "worktree_reused"}:
+                lifecycle_event_type = "worktree_created"
             lifecycle_event = emit(
-                "worktree_created",
+                lifecycle_event_type,
                 dict(self.workspace_metadata),
                 parent_id=started.event_id,
             )

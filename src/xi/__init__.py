@@ -33,7 +33,7 @@ from .models import ModelResponse, OpenAICompatibleModel, ScriptedModel, ToolCal
 from .process_tree import child_process_group_kwargs, run_with_tree_cleanup, terminate_process_tree
 from .runtime import AgentRuntime, RunResult
 from .session import RecoveryPoint, SessionProjection, SessionProjectionError, project_session
-from .worktree import WorktreeCleanup, WorktreeError, WorktreeManager, WorktreeRecord
+from .worktree import GoalWorktreeManager, GoalWorktreeRecord, WorktreeCleanup, WorktreeError, WorktreeManager, WorktreeRecord
 
 __all__ = [
     "__version__",
@@ -72,6 +72,8 @@ __all__ = [
     "child_process_group_kwargs",
     "terminate_process_tree",
     "run_with_tree_cleanup",
+    "GoalWorktreeManager",
+    "GoalWorktreeRecord",
     "WorktreeCleanup",
     "WorktreeError",
     "WorktreeManager",

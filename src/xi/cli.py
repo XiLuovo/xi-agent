@@ -81,6 +81,7 @@ from .context import (
     SearchContextBuilder,
 )
 from .events import Event, JsonlSessionStore
+from .goals import GoalError, GoalStore
 from .executor import DockerExecutor, DryRunExecutor, RestrictedLocalExecutor
 from .executor import ToolResultVerificationExecutor
 from .models import OpenAICompatibleModel, ScriptedModel
@@ -89,7 +90,7 @@ from .replay import ReplayError, load_trace
 from .runtime import AgentRuntime
 from .session import SessionProjection, SessionProjectionError, project_session
 from .tools import ToolExecutor
-from .worktree import WorktreeError, WorktreeManager
+from .worktree import GoalWorktreeManager, WorktreeError, WorktreeManager
 
 
 _console = Console()
@@ -331,6 +332,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--auto-approve", action="store_true", help="自动批准未命中拒绝规则的命令")
     parser.add_argument("--dry-run", action="store_true", help="只记录修改和命令，不实际执行")
     parser.add_argument("--json", action="store_true", help="将事件以 JSONL 输出到 stdout")
+    parser.add_argument(
+        "--yes", dest="goal_cleanup_yes", action="store_true",
+        help="执行显式确认的 Goal worktree 清理（默认只预览）",
+    )
+    parser.add_argument(
+        "--include-ignored", dest="goal_cleanup_include_ignored", action="store_true",
+        help="确认清理时同时删除 Goal worktree 中被 Git 忽略的文件",
+    )
     parser.add_argument("--version", action="version", version="xi-agent 0.1.0")
     return parser
 
@@ -340,6 +349,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     args.json = args.json or args.jsonl
+    if args.goal_cleanup_yes or args.goal_cleanup_include_ignored:
+        is_goal_cleanup = (
+            args.command == "goal"
+            and bool(args.command_args)
+            and args.command_args[0] == "cleanup"
+        )
+        if not is_goal_cleanup:
+            parser.error("--yes 和 --include-ignored 仅用于 xi goal cleanup")
+    goal_run = None
+    if args.command == "goal":
+        goal_result = _prepare_goal_command(parser, args)
+        if isinstance(goal_result, int):
+            return goal_result
+        goal_run = goal_result
+    if goal_run is not None:
+        # Goal Runs always use their own persistent worktree.
+        args.worktree = False
+        args.keep_worktree = False
+        args.worktree_root = None
     if args.context_budget_chars is not None and args.context_budget_chars <= 0:
         parser.error("--context-budget-chars 必须是正整数")
     if args.completion_rejection_budget <= 0 or args.repeated_failure_budget <= 0:
@@ -372,9 +400,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--docker-image 仅用于 --executor docker")
     if args.command != "fork" and args.at_event is not None:
         parser.error("--at-event 仅用于 xi fork")
-    if args.keep_worktree and not args.worktree:
+    if args.keep_worktree and not args.worktree and goal_run is None:
         parser.error("--keep-worktree 仅用于 --worktree")
-    if args.worktree_root and not args.worktree:
+    if args.worktree_root and not args.worktree and goal_run is None:
         parser.error("--worktree-root 仅用于 --worktree")
     if args.worktree and args.command in {"resume", "fork", "replay"}:
         parser.error("--worktree 当前只支持新的普通任务，不支持 resume/fork/replay")
@@ -431,19 +459,70 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif session_action == "fork" and projection is not None:
         trace_path = _resolve_fork_trace_path(parser, args.trace, workspace, projection)
     else:
-        trace_path = _resolve_trace_path(
-            args.trace,
-            source_workspace if worktree_record is not None else workspace,
+        trace_workspace = (
+            goal_run[0].workspace
+            if goal_run is not None
+            else (source_workspace if worktree_record is not None else workspace)
         )
+        trace_path = _resolve_trace_path(args.trace, trace_workspace)
+    if goal_run is not None and goal_run[2] == "run" and trace_path.exists():
+        parser.error(f"goal run 必须写入新 Trace，目标路径已存在: {trace_path}")
     if session_action == "resume" and projection is not None and args.trace is not None:
         requested_trace = Path(args.trace).expanduser().resolve()
         if requested_trace != projection.source:
             parser.error("resume 会继续写入原 trace，不能通过 --trace 改写到其他文件")
 
-    on_append = _print_event if args.json else (_render_interactive_event if prompt is None else None)
+    display_on_append = _print_event if args.json else (_render_interactive_event if prompt is None else None)
+    if goal_run is None:
+        on_append = display_on_append
+    else:
+        goal_store_for_events, goal_id_for_events, _ = goal_run
+        def on_append(event):
+            if event.type in {"run_started", "run_finished", "run_failed"}:
+                goal_store_for_events.observe_runtime_event(goal_id_for_events, trace_path, event)
+            if display_on_append is not None:
+                display_on_append(event)
+
+    goal_workspace_metadata = None
+    if goal_run is not None:
+        goal_store_for_metadata, goal_id_for_metadata, _ = goal_run
+        goal_for_metadata = goal_store_for_metadata.get(goal_id_for_metadata)
+        if goal_for_metadata.execution_workspace is not None:
+            goal_workspace_metadata = {
+                "workspace_mode": "worktree",
+                "workspace_lifecycle": "goal_persistent",
+                "workspace_event_type": (
+                    "worktree_created" if not goal_for_metadata.runs else "worktree_reused"
+                ),
+                "goal_id": goal_for_metadata.goal_id,
+                "source_repo": str(goal_for_metadata.workspace),
+                "worktree_path": str(goal_for_metadata.execution_workspace),
+                "branch": goal_for_metadata.worktree_branch,
+                "base_revision": goal_for_metadata.worktree_base_revision,
+                "cleanup_policy": "retain",
+                "state": "created" if not goal_for_metadata.runs else "reused",
+            }
     store: JsonlSessionStore | None = None
+    goal_lease = None
+    goal_lease_entered = False
     exit_code = 1
     try:
+        if goal_run is not None:
+            goal_store_for_run, goal_id_for_run, goal_action_for_run = goal_run
+            goal_lease = goal_store_for_run.run_lease(goal_id_for_run)
+            goal_lease.__enter__()
+            goal_lease_entered = True
+            current_goal = goal_store_for_run.reconcile_interrupted(goal_id_for_run)
+            if goal_action_for_run == "run" and current_goal.status != "ready":
+                raise GoalError(
+                    f"Goal {goal_id_for_run} 当前状态为 {current_goal.status}；"
+                    "只有 ready 目标可用 goal run，后续轮次请用 goal resume"
+                )
+            if goal_action_for_run == "resume" and current_goal.status not in {"waiting", "blocked"}:
+                raise GoalError(
+                    f"Goal {goal_id_for_run} 当前状态为 {current_goal.status}；"
+                    "只有 waiting/blocked 目标可续接"
+                )
         store = JsonlSessionStore(trace_path, on_append=on_append)
         model = _build_model(args)
         executor = _build_executor(args, workspace)
@@ -478,7 +557,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             auto_approve=args.auto_approve,
             approval_callback=_approval_prompt,
             context_budget_chars=context_budget_chars,
-            workspace_metadata=(worktree_record.summary() if worktree_record else None),
+            workspace_metadata=(
+                worktree_record.summary() if worktree_record else goal_workspace_metadata
+            ),
             patch_reviewer=patch_reviewer,
             completion_rejection_budget=args.completion_rejection_budget,
             repeated_failure_budget=args.repeated_failure_budget,
@@ -542,7 +623,327 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _error_console.print(Text(f"worktree 生命周期失败：{exc}", style="red"))
         if store is not None:
             store.close()
+        if goal_lease is not None and goal_lease_entered:
+            goal_lease.__exit__(None, None, None)
+    if goal_run is not None:
+        goal_store_for_summary, goal_id_for_summary, _ = goal_run
+        try:
+            current_goal = goal_store_for_summary.get(goal_id_for_summary)
+            if args.json:
+                print(json.dumps({"goal": current_goal.to_dict()}, ensure_ascii=False))
+            else:
+                _console.print(
+                    f"Goal {goal_id_for_summary}: {current_goal.status} "
+                    f"（{len(current_goal.runs)} 个 Run）"
+                )
+        except GoalError as exc:
+            _error_console.print(Text(f"读取 Goal 状态失败：{exc}", style="red"))
+            exit_code = 1
     return exit_code
+
+
+def _prepare_goal_command(parser: argparse.ArgumentParser, args: argparse.Namespace):
+    """Handle Goal management commands or normalize run/resume into the shared CLI path."""
+
+    parts = list(args.command_args)
+    action = parts[0] if parts else "help"
+    usage = (
+        "Goal 用法：xi goal create <描述> | list | show <id> | diff <id> | run <id> | "
+        "resume <id> [-p <续接指令>] | complete <id> | cancel <id> | cleanup <id> [--yes] [--include-ignored]"
+    )
+    if action == "help":
+        print(usage)
+        return 0
+    workspace = Path(args.workspace or Path.cwd()).expanduser().resolve()
+    if not workspace.exists() or not workspace.is_dir():
+        parser.error(f"Goal 工作区不是目录: {workspace}")
+    try:
+        store = GoalStore(workspace)
+    except GoalError as exc:
+        _error_console.print(Text(f"Goal 存储不可用：{exc}", style="red"))
+        return 1
+
+    def emit_goal(goal) -> None:
+        if args.json:
+            print(json.dumps({"goal": goal.to_dict()}, ensure_ascii=False))
+        else:
+            _console.print(
+                f"{goal.goal_id}  {goal.status}  {goal.description}"
+            )
+
+    if action == "create":
+        description = " ".join(parts[1:]).strip()
+        if not description:
+            parser.error(f"用法：xi goal create <描述> [--workspace DIR]\n{usage}")
+        try:
+            goal = store.create(description)
+        except GoalError as exc:
+            _error_console.print(Text(f"创建 Goal 失败：{exc}", style="red"))
+            return 1
+        emit_goal(goal)
+        return 0
+
+    if action == "list":
+        if len(parts) != 1:
+            parser.error(f"用法：xi goal list [--workspace DIR]")
+        goals = store.list()
+        if args.json:
+            print(json.dumps({"goals": [goal.to_dict() for goal in goals]}, ensure_ascii=False))
+        elif not goals:
+            _console.print("当前工作区还没有 Goal。用 xi goal create 创建一个。")
+        else:
+            for goal in goals:
+                _console.print(f"{goal.goal_id}  {goal.status}  {goal.description}")
+        return 0
+
+    if action == "show":
+        if len(parts) != 2:
+            parser.error("用法：xi goal show <id> [--workspace DIR]")
+        try:
+            goal = store.get(parts[1])
+        except GoalError as exc:
+            _error_console.print(Text(f"读取 Goal 失败：{exc}", style="red"))
+            return 1
+        if args.json:
+            emit_goal(goal)
+        else:
+            _console.print(f"Goal {goal.goal_id} [{goal.status}]\n{goal.description}")
+            for index, run in enumerate(goal.runs, 1):
+                completion = run.completion_status or "进行中"
+                _console.print(
+                    f"  Run {index}: {run.run_id} [{run.status}; {completion}]\n"
+                    f"    session: {run.session_id}\n    trace: {run.trace_path}"
+                )
+            if goal.execution_workspace is not None:
+                _console.print(
+                    f"  执行工作区: {goal.execution_workspace}"
+                    f" [{goal.worktree_branch}; "
+                    f"{'已清理' if goal.worktree_cleaned_at else '保留'}]"
+                )
+            if goal.completion_source:
+                _console.print(
+                    f"  完成来源: {goal.completion_source}; {goal.completion_note or ''}"
+                )
+            if goal.cancellation_note:
+                _console.print(f"  取消原因: {goal.cancellation_note}")
+        return 0
+
+    if action == "cleanup":
+        if len(parts) != 2:
+            parser.error(
+                "用法：xi goal cleanup <id> [--yes] [--include-ignored] [--workspace DIR]"
+            )
+        try:
+            goal = store.get(parts[1])
+            if goal.worktree_cleaned_at is not None:
+                payload = {
+                    "goal_id": goal.goal_id,
+                    "removed": False,
+                    "would_remove": False,
+                    "already_cleaned": True,
+                    "worktree_path": str(goal.execution_workspace),
+                    "branch": goal.worktree_branch,
+                    "worktree_cleaned_at": goal.worktree_cleaned_at,
+                }
+                if args.json:
+                    print(json.dumps(payload, ensure_ascii=False))
+                else:
+                    _console.print(f"Goal {goal.goal_id} 的 worktree 已清理。")
+                return 0
+            if goal.status != "completed":
+                raise GoalError("只有已完成的 Goal 才能清理 worktree")
+            if goal.execution_workspace is None:
+                raise GoalError("Goal 没有关联的持久 worktree")
+
+            manager = GoalWorktreeManager(goal.workspace, goal.goal_id)
+            cleanup = manager.cleanup(
+                worktree_path=goal.execution_workspace,
+                branch=goal.worktree_branch,
+                base_revision=goal.worktree_base_revision,
+                execute=args.goal_cleanup_yes,
+                include_ignored=args.goal_cleanup_include_ignored,
+            )
+            if cleanup.removed:
+                try:
+                    goal = store.mark_worktree_cleaned(
+                        goal.goal_id,
+                        execution_workspace=goal.execution_workspace,
+                        branch=goal.worktree_branch,
+                        base_revision=goal.worktree_base_revision,
+                    )
+                except GoalError as exc:
+                    _error_console.print(
+                        Text(
+                            f"worktree 已删除，但 Goal 账本未能记录清理状态：{exc}",
+                            style="red",
+                        )
+                    )
+                    return 1
+        except (GoalError, WorktreeError) as exc:
+            _error_console.print(Text(f"Goal worktree 清理失败：{exc}", style="red"))
+            return 1
+
+        payload = cleanup.summary()
+        payload.update({
+            "goal_id": goal.goal_id,
+            "already_cleaned": False,
+            "worktree_cleaned_at": goal.worktree_cleaned_at,
+        })
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False))
+        elif cleanup.removed:
+            _console.print(
+                f"已清理 worktree：{cleanup.worktree_path}；"
+                f"分支 {cleanup.branch} 保留，合并目标为 {cleanup.merged_into}。"
+            )
+        else:
+            _console.print(
+                f"清理预检通过：{cleanup.worktree_path} 的分支已合并到 "
+                f"{cleanup.merged_into}，且没有未提交改动。\n"
+                "当前仅为预览；执行删除请添加 --yes。"
+            )
+            if cleanup.ignored_paths:
+                if args.goal_cleanup_include_ignored:
+                    _console.print(
+                        "确认删除时也会删除这些 Git 忽略内容："
+                        + ", ".join(cleanup.ignored_paths)
+                    )
+                else:
+                    _console.print(
+                        "发现 Git 忽略内容；若确定一并删除，请同时添加 --include-ignored："
+                        + ", ".join(cleanup.ignored_paths)
+                    )
+        return 0
+
+    if action == "diff":
+        if len(parts) != 2:
+            parser.error("用法：xi goal diff <id> [--workspace DIR]")
+        try:
+            goal = store.get(parts[1])
+            if goal.status == "running":
+                raise GoalError("Goal 正在运行，请等待本轮结束后再查看 diff")
+            if goal.worktree_cleaned_at is not None:
+                raise GoalError("Goal worktree 已清理，不能再查看 diff")
+            if goal.execution_workspace is None:
+                raise GoalError("Goal 尚无隔离工作区；请先运行 xi goal run <id>")
+            diff_text = GoalWorktreeManager(goal.workspace, goal.goal_id).diff(
+                worktree_path=goal.execution_workspace,
+                branch=goal.worktree_branch,
+                base_revision=goal.worktree_base_revision,
+            )
+        except (GoalError, WorktreeError) as exc:
+            _error_console.print(Text(f"读取 Goal diff 失败：{exc}", style="red"))
+            return 1
+        payload = {
+            "goal_id": goal.goal_id,
+            "status": goal.status,
+            "worktree_path": str(goal.execution_workspace),
+            "branch": goal.worktree_branch,
+            "base_revision": goal.worktree_base_revision,
+            "has_changes": bool(diff_text),
+            "diff": diff_text,
+        }
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False))
+        elif diff_text:
+            _console.print(
+                f"Goal {goal.goal_id} 相对 {goal.worktree_base_revision[:12]} 的改动："
+            )
+            sys.stdout.write(diff_text)
+            sys.stdout.flush()
+        else:
+            _console.print(
+                f"Goal {goal.goal_id} 当前没有可显示的改动。"
+                "（Git 忽略的文件不会出现在 diff 中。）"
+            )
+        return 0
+
+    if action in {"complete", "cancel"}:
+        if len(parts) != 2:
+            parser.error(f"用法：xi goal {action} <id> [--workspace DIR]")
+        try:
+            goal = (
+                store.complete(parts[1])
+                if action == "complete"
+                else store.cancel(parts[1])
+            )
+        except GoalError as exc:
+            _error_console.print(Text(f"Goal {action} 失败：{exc}", style="red"))
+            return 1
+        emit_goal(goal)
+        return 0
+
+    if action not in {"run", "resume"} or len(parts) != 2:
+        parser.error(usage)
+    if args.worktree:
+        parser.error(
+            "xi goal run/resume 已自动使用持久 worktree；如需指定目录，请用 --worktree-root"
+        )
+    if args.keep_worktree:
+        parser.error("Goal worktree 始终保留，不需要 --keep-worktree")
+    goal_id = parts[1]
+    try:
+        goal = store.get(goal_id)
+    except GoalError as exc:
+        _error_console.print(Text(f"读取 Goal 失败：{exc}", style="red"))
+        return 1
+
+    try:
+        with store.run_lease(goal_id):
+            goal = store.reconcile_interrupted(goal_id)
+            if action == "run" and goal.status != "ready":
+                raise GoalError(
+                    f"Goal {goal_id} 当前状态为 {goal.status}；只有 ready 目标可用 goal run"
+                )
+            if action == "resume" and goal.status not in {"waiting", "blocked"}:
+                raise GoalError(
+                    f"Goal {goal_id} 当前状态为 {goal.status}；只有 waiting/blocked 目标可续接"
+                )
+            if goal.execution_workspace is None:
+                if goal.runs:
+                    raise GoalError(
+                        "此 Goal 的历史 Run 还没有持久隔离工作区；为避免续接时修改源工作区，Xi 拒绝自动迁移。"
+                    )
+                manager = GoalWorktreeManager(
+                    goal.workspace,
+                    goal.goal_id,
+                    root=args.worktree_root,
+                )
+                record = manager.ensure()
+                goal = store.attach_worktree(
+                    goal.goal_id,
+                    execution_workspace=record.worktree_path,
+                    branch=record.branch,
+                    base_revision=record.base_revision,
+                )
+            else:
+                GoalWorktreeManager(goal.workspace, goal.goal_id).ensure(
+                    worktree_path=goal.execution_workspace,
+                    branch=goal.worktree_branch,
+                    base_revision=goal.worktree_base_revision,
+                )
+            if goal.execution_workspace is None:
+                raise GoalError("Goal 持久工作区没有成功记录")
+            args.workspace = str(goal.execution_workspace)
+    except (GoalError, WorktreeError) as exc:
+        _error_console.print(Text(f"Goal 执行工作区不可用：{exc}", style="red"))
+        return 1
+
+    requested_prompt = args.prompt if args.prompt is not None else args.task
+    if action == "run":
+        args.command = "run"
+        args.command_args = []
+        args.prompt = requested_prompt or goal.description
+    else:
+        latest = goal.latest_run
+        if latest is None:
+            parser.error(f"Goal {goal_id} 还没有 Run，先用 xi goal run {goal_id}")
+        args.command = "resume"
+        args.command_args = [str(latest.trace_path)]
+        args.prompt = requested_prompt or f"继续推进目标：{goal.description}"
+    return store, goal_id, action
+
+
 
 
 def _run_replay_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
