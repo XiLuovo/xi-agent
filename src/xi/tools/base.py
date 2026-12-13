@@ -80,6 +80,11 @@ class ToolRegistry:
                 raise ValueError(f"duplicate tool: {tool.name}")
             self._tools[tool.name] = tool
 
+    def register(self, tool: Tool) -> None:
+        if not tool.name or tool.name in self._tools:
+            raise ValueError("invalid or duplicate tool: " + tool.name)
+        self._tools[tool.name] = tool
+
     def definitions(self) -> list[Mapping[str, Any]]:
         return [tool.definition() for tool in self._tools.values()]
 

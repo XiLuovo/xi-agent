@@ -5,8 +5,8 @@ prompt keywords and the ordinary allow/ask/deny Policy:
 
 - ``answer``: no workspace tool definitions are sent; side effects are
   forbidden and hand-crafted tool calls are refused.
-- ``plan``: only ``read_file`` / ``search_code`` are exposed; side-effect
-  tools are refused even when the model crafts them by hand.
+- ``plan``: only built-in read-only tools and explicitly trusted read-only MCP
+  tools are exposed; side-effect tools are refused even when hand-crafted.
 - ``auto`` (default): read-only first. In interactive mode the full tool set
   is visible so the model can express a side-effect need, but the first
   ``apply_patch`` / ``run_command`` call stops at the runtime Capability Gate
@@ -30,7 +30,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import Any, Iterable
 
 
 class TaskMode(str, Enum):
@@ -77,6 +77,8 @@ def normalize_mode(mode: str | TaskMode | None) -> TaskMode:
 def tool_filter_for_mode(
     mode: str | TaskMode,
     interactive: bool,
+    *,
+    additional_readonly_tools: Iterable[str] = (),
 ) -> frozenset[str] | None:
     """Names of tools the model may *see*; ``None`` means no filtering.
 
@@ -88,12 +90,13 @@ def tool_filter_for_mode(
     """
 
     mode = normalize_mode(mode)
+    readonly_tools = READONLY_TOOLS | frozenset(additional_readonly_tools)
     if mode is TaskMode.ANSWER:
         return frozenset()
     if mode is TaskMode.PLAN:
-        return READONLY_TOOLS
+        return readonly_tools
     if mode is TaskMode.AUTO:
-        return None if interactive else READONLY_TOOLS
+        return None if interactive else readonly_tools
     # implement: full set, side effects pre-authorized.
     return None
 

@@ -84,6 +84,7 @@ from .events import Event, JsonlSessionStore
 from .executor import DockerExecutor, DryRunExecutor, RestrictedLocalExecutor
 from .executor import ToolResultVerificationExecutor
 from .models import OpenAICompatibleModel, ScriptedModel
+from .mcp import MCPDispatchExecutor, MCPError, MCPServerManager
 from .policy import DefaultPolicy
 from .replay import ReplayError, load_trace
 from .runtime import AgentRuntime
@@ -331,6 +332,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--auto-approve", action="store_true", help="自动批准未命中拒绝规则的命令")
     parser.add_argument("--dry-run", action="store_true", help="只记录修改和命令，不实际执行")
     parser.add_argument("--json", action="store_true", help="将事件以 JSONL 输出到 stdout")
+    parser.add_argument(
+        "--mcp-config",
+        help="显式启动配置中的 MCP stdio Server；仅暴露明确列入只读信任清单的工具",
+    )
     parser.add_argument("--version", action="version", version="xi-agent 0.1.0")
     return parser
 
@@ -340,6 +345,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     args.json = args.json or args.jsonl
+    if args.command == "mcp":
+        return _prepare_mcp_command(parser, args)
     if args.context_budget_chars is not None and args.context_budget_chars <= 0:
         parser.error("--context-budget-chars 必须是正整数")
     if args.completion_rejection_budget <= 0 or args.repeated_failure_budget <= 0:
@@ -442,11 +449,19 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     on_append = _print_event if args.json else (_render_interactive_event if prompt is None else None)
     store: JsonlSessionStore | None = None
+    mcp_manager: MCPServerManager | None = None
+    additional_tools = ()
+    additional_readonly_tools: tuple[str, ...] = ()
     exit_code = 1
     try:
         store = JsonlSessionStore(trace_path, on_append=on_append)
         model = _build_model(args)
         executor = _build_executor(args, workspace)
+        if args.mcp_config:
+            mcp_manager = MCPServerManager.from_config(args.mcp_config)
+            executor = MCPDispatchExecutor(executor, mcp_manager)
+            additional_tools = mcp_manager.tools
+            additional_readonly_tools = mcp_manager.tool_names
         context_strategy = projection.context_strategy if projection is not None else args.context_strategy
         context_budget_chars = (
             args.context_budget_chars
@@ -464,7 +479,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             model,
             workspace=workspace,
             executor=executor,
-            policy=DefaultPolicy(allowed_commands=args.allow_command),
+            policy=DefaultPolicy(
+                allowed_commands=args.allow_command,
+                additional_readonly_tools=additional_readonly_tools,
+            ),
+            additional_tools=additional_tools,
+            additional_readonly_tools=additional_readonly_tools,
             session_store=store,
             context_builder=_build_context_builder(context_strategy),
             completion_contract=completion_contract,
@@ -516,6 +536,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             _error_console.print(message)
         exit_code = 1
     finally:
+        if mcp_manager is not None:
+            mcp_manager.close()
         if worktree_manager is not None and worktree_record is not None:
             try:
                 cleanup = worktree_manager.remove()
@@ -543,6 +565,36 @@ def main(argv: Sequence[str] | None = None) -> int:
         if store is not None:
             store.close()
     return exit_code
+
+
+def _prepare_mcp_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    parts = list(args.command_args)
+    if len(parts) != 2 or parts[0] != "inspect":
+        parser.error("用法：xi mcp inspect <config.json> [--json]")
+    try:
+        manager = MCPServerManager.from_config(parts[1], inspect_all=True)
+    except MCPError as exc:
+        _error_console.print(Text(f"MCP Server 检查失败：{exc}", style="red"))
+        return 1
+    try:
+        tools = manager.inspect()
+    finally:
+        manager.close()
+    if args.json:
+        print(json.dumps({"tools": tools}, ensure_ascii=False))
+    elif not tools:
+        _console.print("这些 MCP Server 没有公开 Tools。")
+    else:
+        for tool in tools:
+            trust = "已列入只读信任清单" if tool["trusted_read_only"] else "未信任（不会暴露给模型）"
+            _console.print(Text(
+                f"{tool['qualified_name']} [{trust}]\n"
+                f"  server: {tool['server']}\n"
+                f"  server description (untrusted): {tool['server_description_untrusted']}\n"
+                f"  local trusted description: {tool['trusted_description'] or '(none)'}\n"
+                f"  input schema: {json.dumps(tool['input_schema'], ensure_ascii=False)}"
+            ))
+    return 0
 
 
 def _run_replay_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:

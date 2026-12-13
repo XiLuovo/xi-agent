@@ -84,7 +84,16 @@ class DefaultPolicy(Policy):
         r"\bmkfs\b",
     )
 
-    def __init__(self, *, allowed_commands: Iterable[str] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        allowed_commands: Iterable[str] | None = None,
+        additional_readonly_tools: Iterable[str] = (),
+    ) -> None:
+        self.additional_readonly_tools = frozenset(
+            name.strip() for name in additional_readonly_tools if isinstance(name, str) and name.strip()
+        )
+        self.allowed_tools = type(self).allowed_tools | self.additional_readonly_tools
         self.allowed_commands = frozenset(
             command.strip() for command in (allowed_commands or ()) if command.strip()
         )
@@ -105,6 +114,12 @@ class DefaultPolicy(Policy):
                 Decision.DENY,
                 f"answer 模式不暴露工作区工具，已拒绝: {tool_name}",
                 "tool_allowlist",
+            )
+        if tool_name in self.additional_readonly_tools:
+            return PolicyDecision(
+                Decision.ALLOW,
+                "MCP tool explicitly trusted as read-only",
+                "mcp_readonly_allowlist",
             )
         if tool_name in SIDE_EFFECT_TOOLS and not context.side_effects_authorized:
             # Capability Gating v1 (spec 6.3): side-effect tools need an

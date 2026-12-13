@@ -8,7 +8,7 @@ import hashlib
 import json
 from pathlib import Path
 import time
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 from uuid import uuid4
 
 from .completion import (
@@ -84,6 +84,8 @@ class AgentRuntime:
         *,
         workspace: str | Path = ".",
         tools: ToolRegistry | Sequence[Any] | None = None,
+        additional_tools: Sequence[Any] = (),
+        additional_readonly_tools: Iterable[str] = (),
         policy: Policy | None = None,
         executor: ToolExecutor | None = None,
         session_store: SessionStore | None = None,
@@ -124,6 +126,9 @@ class AgentRuntime:
             self.tools = tools
         else:
             self.tools = ToolRegistry(list(tools))
+        for additional_tool in additional_tools:
+            self.tools.register(additional_tool)
+        self.additional_readonly_tools = frozenset(additional_readonly_tools)
         self.executor = executor if executor is not None else RestrictedLocalExecutor(self.workspace)
         self.policy = policy if policy is not None else DefaultPolicy()
         self.session_store = (
@@ -288,7 +293,11 @@ class AgentRuntime:
         run_capability = RunCapability.start(self.mode)
         session_parent_id = self._session_parent_id if is_session_run else None
         run_events: list[Event] = []
-        visible_tool_filter = tool_filter_for_mode(run_capability.mode, is_interactive)
+        visible_tool_filter = tool_filter_for_mode(
+            run_capability.mode,
+            is_interactive,
+            additional_readonly_tools=self.additional_readonly_tools,
+        )
 
         def visible_definitions() -> list[Mapping[str, Any]]:
             definitions = self.tools.definitions()

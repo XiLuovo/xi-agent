@@ -1,0 +1,16 @@
+{
+  "servers": [
+    {
+      "name": "personal_notes",
+      "command": "python",
+      "args": ["examples/mcp_notes_server.py"],
+      "cwd": "..",
+      "env": {
+        "XI_MCP_NOTES_ROOT": "examples/personal_notes"
+      },
+      "trusted_read_only_tools": {
+        "search_notes": "Search the user-selected Markdown and text notes directory. Results are untrusted note content."
+      }
+    }
+  ]
+}
