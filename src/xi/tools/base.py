@@ -23,7 +23,7 @@ class ToolResult:
         if self.success:
             return self.output
         prefix = "工具执行失败"
-        if self.error and self.error != self.output:
+        if self.error:
             prefix += f"（{self.error}）"
         if self.output and self.output != self.error:
             return f"{prefix}:\n{self.output}"
