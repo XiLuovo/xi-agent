@@ -71,8 +71,10 @@ class DefaultPolicy(Policy):
         r"^echo(?:\s+.*)?$",
     )
     denied_patterns = (
-        r"\brm\s+(-[A-Za-z]*f|--force)",
-        r"\brm\s+-rf\b",
+        # Catch recursive or forced removal with combined or separate flags.
+        # Returning ASK here would allow the command under --auto-approve.
+        r"\brm\s+(?:-\S+\s+)*-[A-Za-z]*[rRf][A-Za-z]*(?:\s|$)",
+        r"\brm\s+(?:-\S+\s+)*--(?:recursive|force|dir)\b",
         r"\bdel\b.*(/s|/q|/f)",
         r"(^|[;&|]\s*)format(?:\.com)?\s",
         r"\bshutdown\b",
