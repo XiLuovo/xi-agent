@@ -515,6 +515,19 @@ def _event_line(event: Event, limit: int) -> str:
             f"contract={_as_text(payload.get('contract')) or '<unknown>'}"
             + (f" missing={_clip(detail, limit)}" if detail else "")
         )
+    if event_type == "completion_evaluated_unfinished":
+        # 运行没走到"模型停止调用工具"那一步就结束了，契约在收尾处补评估一次。
+        # accepted=True 在这里不代表运行成功——它说的是证据够了、但模型没收尾。
+        accepted = "accepted" if payload.get("accepted") else "rejected"
+        missing = payload.get("missing") or []
+        detail = ", ".join(str(item) for item in missing) if isinstance(missing, list) else ""
+        return (
+            f"[completion_evaluated_unfinished] status={accepted} "
+            f"why={_as_text(payload.get('why')) or '-'} "
+            f"completion={_as_text(payload.get('status')) or '-'} "
+            f"contract={_as_text(payload.get('contract')) or '<unknown>'}"
+            + (f" missing={_clip(detail, limit)}" if detail else "")
+        )
     if event_type == "run_finished":
         return (
             f"[run_finished] status={'success' if payload.get('success', True) else 'failed'} "

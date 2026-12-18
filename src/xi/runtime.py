@@ -1036,13 +1036,79 @@ class AgentRuntime:
                             patch_review=patch_review,
                         )
 
+            # 步数耗尽：契约此前只在 `not response.tool_calls` 那一支被评估过，
+            # 因此一直调用工具直到步数用完的运行从不评估契约。它和"什么都没做就
+            # 耗尽"报出完全相同的 blocked / max_steps，调用方分不开两者。
+            #
+            # 这里补上评估，但**不改判**：契约接受的含义是"证据满足契约"，不是
+            # "模型报告完成"。耗尽时模型没给出最终答复，`final_text` 是空的；把它
+            # 转成成功等于替模型编造一个它没做出的完成声明。而且停不下来本身就是
+            # 值得暴露的失败模式。所以 success / completion_status /
+            # termination_reason 全部不动，只把裁决记进 trace。
+            exhaustion_review = _run_patch_review(self.patch_reviewer)
+            if exhaustion_review is not None:
+                # 覆盖掉可能残留的旧值：`patch_review` 绑定在循环里某个更早的步骤，
+                # 拿它当运行结束时的补丁状态就是报了一份过期快照。
+                patch_review = exhaustion_review
+                emit(
+                    "patch_reviewed",
+                    patch_review.to_dict(),
+                    parent_id=turn_parent_id,
+                )
+            exhaustion_completion = self.completion_contract.evaluate(
+                evidence_from_executions(
+                    execution_evidence,
+                    verifications=verification_evidence,
+                    patch_review=patch_review,
+                    repeated_failure_count=verification_repeat_count,
+                )
+            )
+            # 独立事件类型，不复用 `completion_decided`：那个类型已经有三个消费者
+            # 按语义计数——`benchmarks/run.py` 累加 rejections、
+            # `_trace_completion_summary` 按后写覆盖读 termination_reason、
+            # `SessionProjection` 把 rejecting 的裁决还原成一条用户反馈消息。
+            # 在这里复用它会平移已发表的 rejections 计数、可能把 max_steps 覆盖成
+            # 契约自己的 termination_reason，并往重放出来的对话里插入一条模型
+            # 根本没机会响应的反馈。新类型对这三者都不可见。
+            exhaustion_event = emit(
+                "completion_evaluated_unfinished",
+                {
+                    "step": self.max_steps,
+                    "contract": completion_contract_name,
+                    "why": "max_steps",
+                    "accepted": exhaustion_completion.accepted,
+                    "status": exhaustion_completion.status,
+                    "reason": exhaustion_completion.reason,
+                    "missing": list(exhaustion_completion.missing),
+                    "verification_attempts": exhaustion_completion.verification_attempts,
+                    "repeated_failure_count": exhaustion_completion.repeated_failure_count,
+                    "patch_review": (
+                        exhaustion_completion.patch_review.to_dict()
+                        if exhaustion_completion.patch_review is not None
+                        else None
+                    ),
+                },
+                parent_id=turn_parent_id,
+            )
+            if exhaustion_completion.accepted:
+                exhaustion_error = (
+                    f"达到最大步数 {self.max_steps}，模型仍未完成任务"
+                    "（收集到的证据满足完成契约，但模型未给出最终答复）"
+                )
+            else:
+                missing_text = "；".join(exhaustion_completion.missing)
+                exhaustion_error = (
+                    f"达到最大步数 {self.max_steps}，模型仍未完成任务"
+                    f"（证据也不满足完成契约{'：' + missing_text if missing_text else ''}）"
+                )
             return self._failed(
                 emit,
                 run_events,
                 run_id,
                 task,
                 self.max_steps,
-                f"达到最大步数 {self.max_steps}，模型仍未完成任务",
+                exhaustion_error,
+                parent_id=exhaustion_event.event_id,
                 continue_session=is_session_run,
                 messages=messages,
                 completion_status="blocked",
