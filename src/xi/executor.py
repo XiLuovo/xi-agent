@@ -282,7 +282,11 @@ class RestrictedLocalExecutor:
                     success=False,
                 )
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
+            # ``newline=""`` 而不是默认值:Windows 上文本模式会把 "\n" 译成
+            # "\r\n",于是 agent 重写过的文件每一行都与 git 里的 LF 版本不同。
+            # 实测一次 django 运行因此产出 405KB 补丁,而净语义改动只有约 85 行;
+            # patch_bytes 与 patch_empty 都会失真,SWE-bench 判分同样受污染。
+            path.write_text(content, encoding="utf-8", newline="")
             return ToolResult(
                 output=f"已写入 {self.relative_path(path)}",
                 files_changed=[self.relative_path(path)],
@@ -308,7 +312,8 @@ class RestrictedLocalExecutor:
                     f"文件过大（上限 {self.limits.max_file_bytes} 字节）: {self.relative_path(path)}"
                 )
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(new_content, encoding="utf-8")
+            # 同上:保持模型给出的行尾原样,不做平台转译。
+            path.write_text(new_content, encoding="utf-8", newline="")
             changed.append(self.relative_path(path))
         return ToolResult(
             output="已应用补丁: " + (", ".join(changed) if changed else "无文件变化"),
