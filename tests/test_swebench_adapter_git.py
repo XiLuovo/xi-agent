@@ -321,3 +321,55 @@ def test_review_and_patch_ignore_gitignored_build_artifacts(
         assert "src/mod.py" in patch
     finally:
         manager.remove()
+
+
+def test_git_patch_preserves_crlf_bytes_for_tracked_and_untracked_files(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _isolate_git_environment(monkeypatch, tmp_path, autocrlf="false")
+
+    for kind in ("tracked", "untracked"):
+        repo = tmp_path / kind / "repo"
+        target = tmp_path / kind / "target"
+        repo.mkdir(parents=True)
+        _git(repo, "init", "-b", "main")
+        _git(repo, "config", "core.autocrlf", "false")
+        (repo / ".gitattributes").write_bytes(b"*.txt -text\n")
+        if kind == "tracked":
+            (repo / "file.txt").write_bytes(b"alpha\r\nbeta\r\n")
+        else:
+            (repo / "seed.txt").write_bytes(b"seed\n")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "base")
+        base = _git(repo, "rev-parse", "HEAD")
+
+        cloned = subprocess.run(
+            ["git", "clone", "--quiet", str(repo), str(target)],
+            cwd=str(tmp_path),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+        assert cloned.returncode == 0, cloned.stderr.decode(errors="replace")
+        _git(target, "config", "core.autocrlf", "false")
+
+        if kind == "tracked":
+            relative = "file.txt"
+            expected = b"alpha\r\nBETA\r\n"
+            (repo / relative).write_bytes(expected)
+        else:
+            relative = "new.txt"
+            expected = b"first\r\nsecond\r\n"
+            (repo / relative).write_bytes(expected)
+
+        patch = _git_patch(repo, base)
+        applied = subprocess.run(
+            ["git", "-C", str(target), "apply", "--binary", "-"],
+            input=patch.encode("utf-8"),
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        assert applied.returncode == 0, applied.stderr.decode(errors="replace")
+        assert (target / relative).read_bytes() == expected

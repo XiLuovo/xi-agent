@@ -672,14 +672,16 @@ def _git_patch(
         return ""
     pieces: list[str] = []
     if selected is None:
-        tracked = _git(worktree, "diff", "--binary", base_revision)
+        tracked = _git_diff_text(worktree, "diff", "--binary", base_revision)
         if tracked:
             pieces.append(tracked)
     else:
         # 分批执行 tracked diff 再拼接：路径很多时单条命令不会超长，
         # 批次顺序与 include_paths 顺序一致，导出内容与单次调用等价。
         for batch in _path_batches(selected):
-            batch_diff = _git(worktree, "diff", "--binary", base_revision, "--", *batch)
+            batch_diff = _git_diff_text(
+                worktree, "diff", "--binary", base_revision, "--", *batch
+            )
             if batch_diff:
                 pieces.append(batch_diff)
     untracked = _git(worktree, "ls-files", "--others", "--exclude-standard")
@@ -703,20 +705,25 @@ def _git_patch(
             cwd=str(worktree),
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=30,
             check=False,
         )
         if completed.returncode not in {0, 1}:
-            detail = (completed.stderr or completed.stdout or "").strip()
+            detail = (completed.stderr or completed.stdout or b"").decode(
+                "utf-8", "replace"
+            ).strip()
             raise SWEbenchAdapterError(
                 f"无法提取未跟踪文件 patch {relative}: {detail or completed.returncode}"
             )
         if completed.stdout:
-            pieces.append(completed.stdout)
-    return "\n".join(piece.rstrip("\n") for piece in pieces if piece)
+            pieces.append(completed.stdout.decode("utf-8", "replace"))
+    # diff 正文里的 CRLF 与末行空白都是补丁内容。不要 rstrip 后重组，
+    # 否则 CRLF 文件会被改成 LF，甚至生成 git apply 无法识别的补丁。
+    return "".join(
+        piece if piece.endswith("\n") else piece + "\n"
+        for piece in pieces
+        if piece
+    )
 
 
 def _patch_is_well_formed(patch: str) -> bool:
@@ -765,6 +772,32 @@ def _git_base_snapshot(worktree: Path, base_revision: str) -> dict[str, str]:
             continue
         snapshot[relative.replace("\\", "/")] = hashlib.sha256(completed.stdout).hexdigest()
     return snapshot
+
+
+def _git_diff_text(cwd: Path, *arguments: str) -> str:
+    """Run a diff-producing Git command without universal-newline conversion.
+
+    ``text=True`` turns CRLF lines inside a patch into LF. For CRLF files this
+    changes patch content and can make ``git apply`` fail or write wrong bytes.
+    Decode explicitly, preserving every newline and trailing character.
+    """
+
+    completed = subprocess.run(
+        ["git", "-C", str(cwd), *arguments],
+        cwd=str(cwd),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=120,
+        check=False,
+    )
+    if completed.returncode not in {0, 1}:
+        detail = (completed.stderr or completed.stdout or b"").decode(
+            "utf-8", "replace"
+        ).strip()
+        raise SWEbenchAdapterError(
+            f"Git 命令失败 ({' '.join(arguments)}): {detail or completed.returncode}"
+        )
+    return (completed.stdout or b"").decode("utf-8", "replace")
 
 
 def _git_status(repo: Path) -> str:
