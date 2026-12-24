@@ -1,14 +1,13 @@
 """Dependency-aware repository graph primitives.
 
 This module owns the first stage of the ``repo-graph`` context strategy: it
-turns statically resolvable Python imports into a deterministic, auditable
-graph over workspace files.
+turns Python imports and relative JavaScript/TypeScript imports into a
+deterministic, auditable graph over workspace files.
 
 Provenance: the overall idea of ranking a repository map by a dependency graph
 and selecting the most relevant parts inside a budget comes from Aider's repo
 map (see ``docs/design/repo-graph-v1.md`` section 2). This module is an
-independent implementation on top of the standard library ``ast``; no third
-party code is copied.
+independent implementation using Tree-sitter syntax facts.
 
 Scope boundaries that callers may rely on:
 
@@ -24,10 +23,10 @@ Scope boundaries that callers may rely on:
 
 from __future__ import annotations
 
-import ast
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+import posixpath
 import re
 import time
 
@@ -36,6 +35,7 @@ from .context import (
     read_source,
     sort_key,
 )
+from .syntax import ImportRef, ParsedModule, parse_source, parser_identity, parser_metadata, source_language
 
 __all__ = [
     "ImportEdge",
@@ -67,7 +67,6 @@ _BACK_EDGE_WEIGHT = 0.25
 # nodes keep a defined rank and dangling mass has somewhere to go.
 _PERSONALIZATION_PATH = 3.0
 _PERSONALIZATION_SYMBOL = 2.0
-_PERSONALIZATION_READ = 1.0
 _PERSONALIZATION_FLOOR = 0.05
 
 _TASK_MATCH_SYMBOL_BOOST = 1.5
@@ -103,35 +102,6 @@ _IDENTIFIER_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 @dataclass(frozen=True, slots=True)
-class ImportRef:
-    """A single import statement, before workspace resolution.
-
-    ``level`` is 0 for absolute imports and >= 1 for relative ones, matching
-    ``ast.ImportFrom.level``. ``name`` is the imported attribute for
-    ``from x import name`` forms and ``None`` for plain ``import x``.
-    """
-
-    level: int
-    module: str
-    name: str | None = None
-    star: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class ParsedModule:
-    """Cached per-file parse result.
-
-    ``defined`` is collected in the same AST pass because later stages need
-    symbol ownership; keeping it here avoids re-parsing.
-    """
-
-    relative_path: str
-    imports: tuple[ImportRef, ...] = ()
-    defined: tuple[str, ...] = ()
-    parse_failed: bool = False
-
-
-@dataclass(frozen=True, slots=True)
 class ImportEdge:
     """A resolved ``referencer -> definer`` edge."""
 
@@ -160,7 +130,7 @@ class ModuleIndex:
 
 @dataclass(frozen=True, slots=True)
 class ImportGraph:
-    """Deterministic import graph over workspace Python files."""
+    """Deterministic static import graph over supported workspace source files."""
 
     nodes: tuple[str, ...]
     edges: tuple[ImportEdge, ...]
@@ -171,6 +141,9 @@ class ImportGraph:
     parsed_files: int = 0
     degraded: bool = False
     degrade_reason: str | None = None
+    languages: tuple[str, ...] = ()
+    parser: dict[str, object] = field(default_factory=dict)
+    syntax_errors: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,6 +210,9 @@ class MapSelection:
     rank_converged: bool
     degraded: bool
     degrade_reason: str | None
+    languages: tuple[str, ...] = ()
+    parser: dict[str, object] = field(default_factory=dict)
+    syntax_errors: int = 0
 
     @property
     def has_task_signal(self) -> bool:
@@ -276,6 +252,9 @@ class MapSelection:
             rank_converged=False,
             degraded=True,
             degrade_reason=graph.degrade_reason or reason,
+            languages=graph.languages,
+            parser=dict(graph.parser),
+            syntax_errors=graph.syntax_errors,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -300,11 +279,14 @@ class MapSelection:
             "rank_converged": self.rank_converged,
             "degraded": self.degraded,
             "degrade_reason": self.degrade_reason,
+            "languages": list(self.languages),
+            "parser": dict(self.parser),
+            "syntax_errors": self.syntax_errors,
         }
 
 
 class ParseCache:
-    """Parse results keyed by ``(relative path, mtime_ns, size)``.
+    """Parse results keyed by workspace path, file version and parser identity.
 
     A full AST pass over a large checkout is far too slow to repeat on every
     run, and the key must not be the path alone: fixtures and worktrees reuse
@@ -314,7 +296,7 @@ class ParseCache:
     __slots__ = ("_entries",)
 
     def __init__(self) -> None:
-        self._entries: dict[tuple[str, int, int], ParsedModule] = {}
+        self._entries: dict[tuple[str, int, int, str], ParsedModule] = {}
 
     def get(
         self,
@@ -334,14 +316,19 @@ class ParseCache:
             stat = path.stat()
         except OSError:
             return None
-        key = (relative, stat.st_mtime_ns, stat.st_size)
+        if stat.st_size > max_source_bytes:
+            return None
+        language = source_language(relative)
+        if language is None:
+            return None
+        key = (str(path.resolve()), stat.st_mtime_ns, stat.st_size, parser_identity(language))
         cached = self._entries.get(key)
         if cached is not None:
             return cached
         source = read_source(path, max_source_bytes)
         if source is None:
             return None
-        parsed = parse_python_module(relative, source)
+        parsed = parse_source(relative, source)
         self._entries[key] = parsed
         return parsed
 
@@ -350,65 +337,8 @@ class ParseCache:
 
 
 def parse_python_module(relative_path: str, source: str) -> ParsedModule:
-    """Extract imports and module-level definitions from Python source.
-
-    Syntax errors are reported as ``parse_failed`` rather than raised: a single
-    unparseable file in a large repository must not abort map construction.
-    """
-
-    try:
-        tree = ast.parse(source)
-    except (SyntaxError, ValueError, RecursionError):
-        return ParsedModule(relative_path=relative_path, parse_failed=True)
-
-    imports: list[ImportRef] = []
-    defined: list[str] = []
-    for node in tree.body:
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name:
-                    imports.append(ImportRef(level=0, module=alias.name))
-        elif isinstance(node, ast.ImportFrom):
-            imports.extend(_import_from_refs(node))
-        elif isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            defined.append(node.name)
-        elif isinstance(node, ast.Assign):
-            defined.extend(_assigned_names(node.targets))
-        elif isinstance(node, ast.AnnAssign):
-            defined.extend(_assigned_names([node.target]))
-    return ParsedModule(
-        relative_path=relative_path,
-        imports=tuple(imports),
-        defined=tuple(dict.fromkeys(defined)),
-    )
-
-
-def _import_from_refs(node: ast.ImportFrom) -> list[ImportRef]:
-    level = int(node.level or 0)
-    module = node.module or ""
-    refs: list[ImportRef] = []
-    for alias in node.names:
-        if alias.name == "*":
-            refs.append(ImportRef(level=level, module=module, star=True))
-        else:
-            refs.append(ImportRef(level=level, module=module, name=alias.name))
-    if not refs:
-        refs.append(ImportRef(level=level, module=module))
-    return refs
-
-
-def _assigned_names(targets: list[ast.expr]) -> list[str]:
-    names: list[str] = []
-    for target in targets:
-        if isinstance(target, ast.Name):
-            names.append(target.id)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            names.extend(
-                element.id
-                for element in target.elts
-                if isinstance(element, ast.Name)
-            )
-    return names
+    """Compatibility entry point backed by the shared Tree-sitter parser."""
+    return parse_source(relative_path, source, language="python")
 
 
 def build_module_index(python_files: list[str]) -> ModuleIndex:
@@ -570,17 +500,19 @@ def build_import_graph(
         max_files=max_files,
         max_depth=max_depth,
     )
-    python_files = [
+    source_files = [
         path.as_posix()
         for path in files
-        if path.suffix.casefold() == ".py"
+        if source_language(path) is not None
     ]
+    python_files = [path for path in source_files if source_language(path) == "python"]
     index = build_module_index(python_files)
+    languages = tuple(sorted({source_language(path) for path in source_files}))
 
     parsed: list[ParsedModule] = []
     parse_failures = 0
     degrade_reason: str | None = None
-    for relative in python_files:
+    for relative in source_files:
         if len(parsed) >= max_parsed_files:
             degrade_reason = "parse_budget_exceeded"
             break
@@ -594,9 +526,9 @@ def build_import_graph(
             parse_failures += 1
         parsed.append(module)
 
-    edges, unresolved = _resolve_edges(parsed, index=index)
+    edges, unresolved = _resolve_edges(parsed, index=index, source_files=frozenset(source_files))
     return ImportGraph(
-        nodes=tuple(sorted(python_files, key=sort_key)),
+        nodes=tuple(sorted(source_files, key=sort_key)),
         edges=edges,
         modules=tuple(sorted(parsed, key=lambda item: sort_key(item.relative_path))),
         unresolved_imports=unresolved,
@@ -605,6 +537,9 @@ def build_import_graph(
         parsed_files=len(parsed),
         degraded=degrade_reason is not None,
         degrade_reason=degrade_reason,
+        languages=languages,
+        parser=parser_metadata(languages),
+        syntax_errors=sum(module.syntax_errors for module in parsed),
     )
 
 
@@ -612,6 +547,7 @@ def _resolve_edges(
     parsed: list[ParsedModule],
     *,
     index: ModuleIndex,
+    source_files: frozenset[str],
 ) -> tuple[tuple[ImportEdge, ...], int]:
     """Resolve every parsed import into deduplicated, sorted edges."""
 
@@ -619,11 +555,10 @@ def _resolve_edges(
     unresolved = 0
     for module in parsed:
         for reference in module.imports:
-            target = resolve_import(
-                reference,
-                importer=module.relative_path,
-                index=index,
-            )
+            if module.language == "python":
+                target = resolve_import(reference, importer=module.relative_path, index=index)
+            else:
+                target = _resolve_ecmascript_import(reference.module, module.relative_path, source_files)
             if target is None:
                 unresolved += 1
                 continue
@@ -650,6 +585,31 @@ def _resolve_edges(
         )
     )
     return ordered, unresolved
+
+
+def _resolve_ecmascript_import(specifier: str, importer: str, files: frozenset[str]) -> str | None:
+    """Resolve relative source imports, without executing npm/tsconfig loaders."""
+    if not specifier.startswith(("./", "../")):
+        return None
+    target = posixpath.normpath(posixpath.join(posixpath.dirname(importer), specifier))
+    if target == ".." or target.startswith("../") or target.startswith("/"):
+        return None
+    is_code = lambda path: source_language(path) in {"javascript", "typescript", "tsx"}
+    if target in files and is_code(target):
+        return target
+    suffix = posixpath.splitext(target)[1]
+    substitutions = {".js": (".ts", ".tsx"), ".jsx": (".tsx",), ".mjs": (".mts",), ".cjs": (".cts",)}
+    if suffix in substitutions:
+        candidates = [target[:-len(suffix)] + extension for extension in substitutions[suffix]]
+    elif source_language(target) is not None or suffix in {".json", ".css", ".svg", ".png"}:
+        candidates = []
+    else:
+        extensions = (".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs")
+        if source_language(importer) == "javascript":
+            extensions = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
+        candidates = [target + extension for extension in extensions]
+        candidates.extend(posixpath.join(target, "index" + extension) for extension in extensions)
+    return next((path for path in candidates if path in files and is_code(path)), None)
 
 
 def _task_tokens(task: str) -> tuple[set[str], str]:
@@ -682,12 +642,7 @@ def _path_matches_task(relative: str, tokens: set[str], normalized_task: str) ->
     return len(stem) >= _MIN_STEM_MATCH_LENGTH and stem in tokens
 
 
-def build_personalization(
-    graph: ImportGraph,
-    *,
-    task: str,
-    read_paths: tuple[str, ...] = (),
-) -> dict[str, float]:
+def _build_personalization(graph: ImportGraph, *, task: str) -> dict[str, float]:
     """Build the task-relevance bias for personalized PageRank (SPEC 7.3).
 
     This is the only place task information enters the ranking. Without it the
@@ -698,7 +653,6 @@ def build_personalization(
 
     tokens, normalized = _task_tokens(task)
     defined_by_path = {module.relative_path: module.defined for module in graph.modules}
-    already_read = set(read_paths)
     discriminative = _discriminative_symbols(defined_by_path, tokens)
 
     weights: dict[str, float] = {}
@@ -708,8 +662,6 @@ def build_personalization(
             weight += _PERSONALIZATION_PATH
         if any(name in discriminative for name in defined_by_path.get(node, ())):
             weight += _PERSONALIZATION_SYMBOL
-        if node in already_read:
-            weight += _PERSONALIZATION_READ
         weights[node] = weight
     return weights
 
@@ -875,12 +827,7 @@ def _symbol_scores(
     )
 
 
-def rank_graph(
-    graph: ImportGraph,
-    *,
-    task: str,
-    read_paths: tuple[str, ...] = (),
-) -> RankedMap:
+def rank_graph(graph: ImportGraph, *, task: str) -> RankedMap:
     """Rank files and symbol definitions by task-biased relevance.
 
     Determinism is a hard requirement here, not a nicety: Replay and the
@@ -889,7 +836,7 @@ def rank_graph(
     fixed (SPEC 7.5).
     """
 
-    personalization = build_personalization(graph, task=task, read_paths=read_paths)
+    personalization = _build_personalization(graph, task=task)
     outgoing, totals = _adjacency(graph)
     ranks, iterations, converged = _power_iteration(
         graph.nodes,
@@ -969,9 +916,14 @@ def select_map_entries(
     # even with budget left over.
     included = 0
     dropped = 0
+    locations = {
+        (module.relative_path, symbol.name): symbol.location
+        for module in graph.modules for symbol in module.symbols if symbol.owner is None
+    }
     for path, symbol, _score in ranked.symbols:
         candidate_group = grouped.setdefault(path, [])
-        candidate_group.append(symbol)
+        location = locations.get((path, symbol))
+        candidate_group.append(f"{symbol} [{location}]" if location else symbol)
         candidate = _render_entries(skeleton, grouped, rank_order)
         if measure(candidate) > budget_chars:
             candidate_group.pop()
@@ -1000,5 +952,8 @@ def select_map_entries(
         rank_converged=ranked.converged,
         degraded=graph.degraded,
         degrade_reason=graph.degrade_reason,
+        languages=graph.languages,
+        parser=dict(graph.parser),
+        syntax_errors=graph.syntax_errors,
     )
     return rendered, selection

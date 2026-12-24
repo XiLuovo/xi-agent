@@ -378,7 +378,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="search",
         help=(
             "上下文策略：search 按需搜索；repo-map 预先提供受限仓库地图；"
-            "repo-graph 在地图基础上按 Python 依赖关系与任务相关性排序"
+            "repo-graph 按 Python/JS/TS 静态导入关系与任务相关性排序"
         ),
     )
     parser.add_argument(

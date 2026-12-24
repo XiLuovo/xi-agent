@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import ast
 from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
 import re
 from typing import TYPE_CHECKING, Any, Protocol
+
+from .syntax import outline, parse_source, source_language
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle guard
     from .repomap import MapSelection
@@ -166,7 +167,7 @@ class RepoGraphContextBuilder:
     """Build a dependency-ranked repository map before model execution.
 
     Unlike ``RepoMapContextBuilder``, which lists files and symbols in
-    traversal order, this builder resolves Python imports into a graph, ranks
+    traversal order, this builder resolves static source imports into a graph, ranks
     files and definitions by task-biased relevance, and fills the character
     budget in rank order.
 
@@ -176,7 +177,7 @@ class RepoGraphContextBuilder:
 
     Two honest boundaries, both recorded in the returned selection:
 
-    * The graph layer is Python-only. Other languages contribute no edges.
+    * The graph handles Python and relative JavaScript/TypeScript imports.
     * Identifier matching is ASCII, so a task written entirely in another
       script personalizes nothing and the ranking degrades to static
       centrality -- no better than the plain symbol map.
@@ -273,7 +274,7 @@ class RepoGraphContextBuilder:
             cache=self._cache,
         )
         if not graph.nodes:
-            # No Python files: fall back to the plain symbol map rather than
+            # No supported source files: fall back to the plain symbol map rather than
             # emitting an empty graph-shaped map.
             fallback = _build_repository_map(
                 workspace,
@@ -289,7 +290,7 @@ class RepoGraphContextBuilder:
                     graph,
                     budget_chars=self.max_map_chars,
                     used_chars=len(fallback),
-                    reason="no_python_files",
+                    reason="no_supported_files",
                 ),
                 (),
             )
@@ -352,24 +353,6 @@ _SENSITIVE_NAME_PATTERN = re.compile(
 )
 
 _GENERIC_SYMBOL_PATTERNS: dict[str, tuple[tuple[str, re.Pattern[str]], ...]] = {
-    ".js": (
-        ("function", re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)", re.MULTILINE)),
-        ("class", re.compile(r"^\s*(?:export\s+)?(?:default\s+)?class\s+([A-Za-z_$][\w$]*)", re.MULTILINE)),
-    ),
-    ".jsx": (
-        ("function", re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)", re.MULTILINE)),
-        ("class", re.compile(r"^\s*(?:export\s+)?(?:default\s+)?class\s+([A-Za-z_$][\w$]*)", re.MULTILINE)),
-    ),
-    ".ts": (
-        ("function", re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)", re.MULTILINE)),
-        ("class", re.compile(r"^\s*(?:export\s+)?(?:default\s+)?class\s+([A-Za-z_$][\w$]*)", re.MULTILINE)),
-        ("type", re.compile(r"^\s*(?:export\s+)?(?:interface|type|enum)\s+([A-Za-z_$][\w$]*)", re.MULTILINE)),
-    ),
-    ".tsx": (
-        ("function", re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)", re.MULTILINE)),
-        ("class", re.compile(r"^\s*(?:export\s+)?(?:default\s+)?class\s+([A-Za-z_$][\w$]*)", re.MULTILINE)),
-        ("type", re.compile(r"^\s*(?:export\s+)?(?:interface|type|enum)\s+([A-Za-z_$][\w$]*)", re.MULTILINE)),
-    ),
     ".go": (
         ("func", re.compile(r"^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\s*\(", re.MULTILINE)),
         ("type", re.compile(r"^\s*type\s+([A-Za-z_]\w*)\s+(?:struct|interface)\b", re.MULTILINE)),
@@ -396,7 +379,7 @@ def _build_repository_map(
     max_symbols_per_file: int,
     max_source_bytes: int,
 ) -> str:
-    files, files_truncated = _collect_repository_files(
+    files, files_truncated = collect_repository_files(
         workspace,
         max_files=max_files,
         max_depth=max_depth,
@@ -430,12 +413,19 @@ def _build_repository_map(
     return _clip_block(f"文件树：\n{tree}\n\n模块符号：\n{symbols}", max_chars)
 
 
-def _collect_repository_files(
+def collect_repository_files(
     workspace: Path,
     *,
     max_files: int,
     max_depth: int,
 ) -> tuple[list[Path], bool]:
+    """Walk the workspace and return the readable files, plus whether it truncated.
+
+    ``repomap`` builds its import graph from exactly this file set, so the skip
+    rules must stay defined only here — two walks that disagree would let the
+    graph rank a file the symbol map never shows.
+    """
+
     files: list[Path] = []
 
     for root, directory_names, file_names in os.walk(
@@ -460,10 +450,10 @@ def _collect_repository_files(
                     for name in directory_names
                     if not _skip_directory(root_path / name)
                 ),
-                key=_sort_key,
+                key=sort_key,
             )
 
-        for name in sorted(file_names, key=_sort_key):
+        for name in sorted(file_names, key=sort_key):
             path = root_path / name
             if _skip_file(path):
                 continue
@@ -475,7 +465,7 @@ def _collect_repository_files(
             if len(files) > max_files:
                 return files[:max_files], True
 
-    files.sort(key=lambda path: _sort_key(path.as_posix()))
+    files.sort(key=lambda path: sort_key(path.as_posix()))
     return files, False
 
 
@@ -523,17 +513,18 @@ def _extract_symbols(
     max_source_bytes: int,
 ) -> list[str]:
     suffix = path.suffix.casefold()
-    if suffix != ".py" and suffix not in _GENERIC_SYMBOL_PATTERNS:
+    language = source_language(path)
+    if language is None and suffix not in _GENERIC_SYMBOL_PATTERNS:
         return []
-    source = _read_source(path, max_source_bytes)
+    source = read_source(path, max_source_bytes)
     if source is None:
         return []
-    if suffix == ".py":
-        return _extract_python_symbols(source, max_symbols)
+    if language is not None:
+        return outline(parse_source(path.name, source), max_symbols)
     return _extract_generic_symbols(source, suffix, max_symbols)
 
 
-def _read_source(path: Path, max_source_bytes: int) -> str | None:
+def read_source(path: Path, max_source_bytes: int) -> str | None:
     if path.is_symlink():
         return None
     try:
@@ -547,81 +538,8 @@ def _read_source(path: Path, max_source_bytes: int) -> str | None:
 
 
 def _extract_python_symbols(source: str, limit: int) -> list[str]:
-    try:
-        module = ast.parse(source)
-    except (SyntaxError, ValueError):
-        return []
-
-    imports: list[str] = []
-    declarations: list[str] = []
-    for node in module.body:
-        if isinstance(node, ast.Import):
-            imports.extend(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            prefix = "." * node.level
-            imports.append(prefix + (node.module or ""))
-        elif isinstance(node, ast.ClassDef):
-            bases = [name for base in node.bases if (name := _dotted_name(base))]
-            suffix = f"({', '.join(bases)})" if bases else ""
-            declarations.append(f"class {node.name}{suffix}")
-            for child in node.body:
-                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    declarations.append(_python_function_symbol(child, owner=node.name))
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            declarations.append(_python_function_symbol(node))
-        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
-            declarations.extend(f"constant {name}" for name in _assigned_constants(node))
-
-    result: list[str] = []
-    unique_imports = list(dict.fromkeys(value for value in imports if value))
-    if unique_imports:
-        shown = unique_imports[:8]
-        import_text = ", ".join(shown)
-        if len(unique_imports) > len(shown):
-            import_text += ", …"
-        result.append(f"imports: {import_text}")
-    result.extend(declarations)
-    if len(result) > limit:
-        return [*result[:limit], "…（符号已截断）"]
-    return result
-
-
-def _python_function_symbol(
-    node: ast.FunctionDef | ast.AsyncFunctionDef,
-    *,
-    owner: str | None = None,
-) -> str:
-    arguments: list[str] = []
-    arguments.extend(argument.arg for argument in node.args.posonlyargs)
-    arguments.extend(argument.arg for argument in node.args.args)
-    if node.args.vararg is not None:
-        arguments.append(f"*{node.args.vararg.arg}")
-    elif node.args.kwonlyargs:
-        arguments.append("*")
-    arguments.extend(argument.arg for argument in node.args.kwonlyargs)
-    if node.args.kwarg is not None:
-        arguments.append(f"**{node.args.kwarg.arg}")
-    qualified_name = f"{owner}.{node.name}" if owner else node.name
-    prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
-    return f"{prefix} {qualified_name}({', '.join(arguments)})"
-
-
-def _assigned_constants(node: ast.Assign | ast.AnnAssign) -> list[str]:
-    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-    result: list[str] = []
-    for target in targets:
-        if isinstance(target, ast.Name) and target.id.isupper():
-            result.append(target.id)
-    return result
-
-
-def _dotted_name(node: ast.expr) -> str | None:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        parent = _dotted_name(node.value)
-        return f"{parent}.{node.attr}" if parent else node.attr
-    return None
+    """Compatibility helper; all supported languages use the same parser."""
+    return outline(parse_source("module.py", source), limit)
 
 
 def _extract_generic_symbols(source: str, suffix: str, limit: int) -> list[str]:
@@ -636,37 +554,6 @@ def _extract_generic_symbols(source: str, suffix: str, limit: int) -> list[str]:
     return symbols
 
 
-def collect_repository_files(
-    workspace: Path,
-    *,
-    max_files: int,
-    max_depth: int,
-) -> tuple[list[Path], bool]:
-    """Public seam over the shared repository walk.
-
-    ``repomap`` needs the exact same readable-file set as the symbol map, so
-    the skip rules stay defined in one place.
-    """
-
-    return _collect_repository_files(
-        workspace,
-        max_files=max_files,
-        max_depth=max_depth,
-    )
-
-
-def read_source(path: Path, max_source_bytes: int) -> str | None:
-    """Public seam over the shared bounded source reader."""
-
-    return _read_source(path, max_source_bytes)
-
-
-def sort_key(value: str) -> tuple[str, str]:
-    """Public seam over the shared deterministic sort key."""
-
-    return _sort_key(value)
-
-
 def _clip_block(value: str, limit: int) -> str:
     if len(value) <= limit:
         return value
@@ -679,7 +566,7 @@ def _clip_block(value: str, limit: int) -> str:
     return prefix + marker
 
 
-def _sort_key(value: str) -> tuple[str, str]:
+def sort_key(value: str) -> tuple[str, str]:
     return value.casefold(), value
 
 
