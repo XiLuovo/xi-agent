@@ -8,7 +8,8 @@ import json
 from pathlib import Path
 import re
 import sys
-from typing import Any, Sequence
+import time
+from typing import Any, Mapping, Sequence
 from uuid import uuid4
 
 try:  # Optional at import time; the package remains usable with ScriptedModel.
@@ -68,6 +69,25 @@ except ImportError:  # pragma: no cover - exercised only in dependency-free inst
     def _strip_markup(value: str) -> str:
         return re.sub(r"\[/?[A-Za-z][^\]]*\]", "", value)
 
+try:  # Optional: Claude-Code-style slash-command completion.
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.application import run_in_terminal
+    from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
+    from prompt_toolkit.completion import Completer, Completion
+    from prompt_toolkit.history import InMemoryHistory
+    from prompt_toolkit.key_binding import KeyBindings
+except ImportError:  # pragma: no cover - exercised when the optional extra is absent
+    PromptSession = None  # type: ignore[assignment]
+    run_in_terminal = None  # type: ignore[assignment]
+    AutoSuggestFromHistory = None  # type: ignore[assignment]
+    Completer = object  # type: ignore[assignment,misc]
+    Completion = None  # type: ignore[assignment]
+    InMemoryHistory = None  # type: ignore[assignment]
+    KeyBindings = None  # type: ignore[assignment]
+
+
+_PROMPT_TOOLKIT_AVAILABLE = PromptSession is not None
+
 from .completion import (
     EvidenceCompletionContract,
     StrictCompletionContract,
@@ -112,6 +132,7 @@ _HELP_TEXT = """Xi 常用命令
   xi -p "任务"                 一次性执行后退出
   xi resume <trace.jsonl>      继续会话
   xi replay <trace.jsonl>      回放
+  交互中 Ctrl+T 展开最近一次思考过程（无 prompt_toolkit 时用 /thinking）
 
 记忆
   xi memory                    管理工作区记忆
@@ -175,6 +196,91 @@ consolidate 真正执行拒绝/标记 stale 要加 --memory-apply。
 记忆默认放在工作区外的本地状态目录；同一 git 仓库的 worktree 共用。
 仓库内的 .xi/memory 按 source=repo 处理，不会注入，也读不到。
 """
+
+
+_SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
+    ("/help", "查看可用命令"),
+    ("/memory", "查看记忆状态/帮助"),
+    ("/memory list", "看会被注入的记忆"),
+    ("/memory pending", "看模型写入的待审候选"),
+    ("/memory approve ", "批准候选（后接 id）"),
+    ("/memory reject ", "拒绝候选（后接 id）"),
+    ("/memory add", "交互式添加一条"),
+    ("/memory show ", "看一条正文（后接 id）"),
+    ("/memory path", "打印记忆目录"),
+    ("/memory reindex", "重建 MEMORY.md"),
+    ("/memory rebuild", "从 events.jsonl 重建 topics"),
+    ("/memory consolidate", "检查过期/重复（只报告）"),
+    ("/reset", "清除当前对话上下文"),
+    ("/exit", "退出"),
+    ("/quit", "退出"),
+)
+
+
+def _slash_completions(text: str) -> list[tuple[str, str]]:
+    if not text.startswith("/"):
+        return []
+    return [
+        (command, description)
+        for command, description in _SLASH_COMMANDS
+        if command.startswith(text) and command != text
+    ]
+
+
+if _PROMPT_TOOLKIT_AVAILABLE:
+    class _SlashCommandCompleter(Completer):  # type: ignore[misc,valid-type]
+        def get_completions(self, document, complete_event):
+            text = document.text_before_cursor
+            for command, description in _slash_completions(text):
+                yield Completion(  # type: ignore[misc]
+                    command,
+                    start_position=-len(text),
+                    display=command,
+                    display_meta=description,
+                )
+else:
+    _SlashCommandCompleter = None
+
+
+def _thinking_key_bindings(on_thinking: Any | None) -> Any | None:
+    if not _PROMPT_TOOLKIT_AVAILABLE or on_thinking is None:
+        return None
+    assert KeyBindings is not None
+    bindings = KeyBindings()
+
+    @bindings.add("c-t")
+    def _show_thinking(event) -> None:
+        try:
+            if run_in_terminal is not None:
+                run_in_terminal(on_thinking)
+            else:
+                on_thinking()
+        except Exception:
+            on_thinking()
+
+    return bindings
+
+
+def _build_prompt_session(*, on_thinking: Any | None = None) -> Any | None:
+    if not _PROMPT_TOOLKIT_AVAILABLE:
+        return None
+    try:
+        bindings = _thinking_key_bindings(on_thinking)
+        kwargs: dict[str, Any] = {}
+        if bindings is not None:
+            kwargs["key_bindings"] = bindings
+        return PromptSession(  # type: ignore[misc]
+            completer=_SlashCommandCompleter(),
+            complete_while_typing=True,
+            history=InMemoryHistory(),
+            auto_suggest=AutoSuggestFromHistory(),
+            reserve_space_for_menu=8,
+            **kwargs,
+        )
+    except Exception:
+        # prompt_toolkit can refuse a redirected/non-console stdout; the
+        # plain rich Prompt remains a usable fallback.
+        return None
 
 
 def _configure_windows_utf8_streams() -> None:
@@ -1733,6 +1839,102 @@ class ModelStreamRenderer:
         self.line_open = False
         self.final_received = False
         self.tool_notice = False
+        self.thinking_steps: list[dict[str, Any]] = []
+        self._current_step: dict[str, Any] | None = None
+
+    def _begin_step(self, payload: Mapping[str, Any]) -> None:
+        step = payload.get("step")
+        current: dict[str, Any] = {
+            "step": step,
+            "started": time.monotonic(),
+            "elapsed": None,
+            "reasoning_characters": 0,
+            "tools": [],
+        }
+        self.thinking_steps.append(current)
+        self.thinking_steps = self.thinking_steps[-20:]
+        self._current_step = current
+
+    def _record_tool_start(self, payload: Mapping[str, Any]) -> None:
+        if self._current_step is None:
+            return
+        self._current_step["tools"].append(
+            {
+                "name": str(payload.get("tool") or "tool"),
+                "status": "running",
+                "elapsed": None,
+            }
+        )
+
+    def _record_tool_finish(self, payload: Mapping[str, Any]) -> None:
+        if self._current_step is None:
+            return
+        name = str(payload.get("tool") or "tool")
+        success = bool(payload.get("success"))
+        tools = self._current_step["tools"]
+        target = None
+        for entry in reversed(tools):
+            if entry.get("name") == name and entry.get("status") == "running":
+                target = entry
+                break
+        if target is None:
+            target = {"name": name, "elapsed": None}
+            tools.append(target)
+        target["status"] = "ok" if success else "error"
+        elapsed = payload.get("elapsed_seconds")
+        if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool):
+            target["elapsed"] = float(elapsed)
+
+    def _finish_step(self, payload: Mapping[str, Any]) -> None:
+        if self._current_step is None:
+            return
+        elapsed = payload.get("elapsed_seconds")
+        if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool):
+            self._current_step["elapsed"] = float(elapsed)
+        elif self._current_step["elapsed"] is None:
+            self._current_step["elapsed"] = round(
+                time.monotonic() - float(self._current_step["started"]),
+                1,
+            )
+        reasoning = payload.get("reasoning_characters")
+        if isinstance(reasoning, int) and not isinstance(reasoning, bool):
+            self._current_step["reasoning_characters"] = reasoning
+
+    def show_last_thinking(self) -> None:
+        """Ctrl+T: print the current Run's recent process details."""
+
+        if not self.thinking_steps:
+            _console.print(Text("还没有可展开的思考过程。", style="dim"))
+            return
+        _console.print()
+        _console.print(Text("▼ 思考过程", style="bold"))
+        for step in self.thinking_steps[-8:]:
+            line = Text(f"  第 {step.get('step')} 步", style="bold")
+            elapsed = step.get("elapsed")
+            if isinstance(elapsed, (int, float)):
+                line.append(f" · {float(elapsed):.1f}s")
+            tools = step.get("tools") or []
+            if tools:
+                line.append(f" · {len(tools)} 次工具")
+            _console.print(line)
+            for tool in tools:
+                status = tool.get("status")
+                symbol = "✓" if status == "ok" else ("✗" if status == "error" else "…")
+                style = "green" if status == "ok" else ("red" if status == "error" else "dim")
+                tool_line = Text(f"    {symbol} ", style=style)
+                tool_line.append(str(tool.get("name")))
+                elapsed = tool.get("elapsed")
+                if isinstance(elapsed, (int, float)):
+                    tool_line.append(f" {float(elapsed):.1f}s", style="dim")
+                _console.print(tool_line)
+            reasoning = step.get("reasoning_characters")
+            if isinstance(reasoning, int) and reasoning > 0:
+                _console.print(
+                    Text(
+                        f"    reasoning: {reasoning} 字符（不展示原文）",
+                        style="dim",
+                    )
+                )
 
     def end_line(self) -> None:
         if self.line_open:
@@ -1741,6 +1943,22 @@ class ModelStreamRenderer:
 
     def __call__(self, event) -> None:
         payload = event.payload
+        if event.type == "run_started":
+            self.thinking_steps = []
+            self._current_step = None
+        elif event.type == "model_requested":
+            self._begin_step(payload)
+        elif event.type == "tool_started":
+            self._record_tool_start(payload)
+        elif event.type == "tool_finished":
+            self._record_tool_finish(payload)
+        elif event.type == "model_stream_progress":
+            if self._current_step is not None:
+                reasoning = payload.get("reasoning_characters")
+                if isinstance(reasoning, int) and not isinstance(reasoning, bool):
+                    self._current_step["reasoning_characters"] = reasoning
+        elif event.type in {"model_stream_finished", "model_responded"}:
+            self._finish_step(payload)
         if event.type == "model_requested":
             self.end_line()
             self.parts, self.final_received, self.tool_notice = [], False, False
@@ -1914,28 +2132,69 @@ def _interactive_memory_command(runtime: AgentRuntime, argument: str) -> None:
 
 
 def _interactive_loop(runtime: AgentRuntime, trace_path: Path, *, stream_renderer=None) -> int:
+    store = getattr(runtime, "memory_store", None)
+    if store is None:
+        memory_hint = "记忆：未开启（启动时加 --memory=read）"
+    else:
+        memory_hint = f"记忆：{len(store.index_items())} 条 active；/memory 管理"
+    completion_hint = (
+        "输入 / 可补全命令；"
+        if _PROMPT_TOOLKIT_AVAILABLE
+        else "（安装 prompt_toolkit 后输入 / 可补全命令）"
+    )
+    prompt_session = _build_prompt_session(
+        on_thinking=getattr(stream_renderer, "show_last_thinking", None),
+    )
+    if prompt_session is None:
+        completion_hint = "（当前终端不支持 / 补全；安装 prompt_toolkit 后重试）"
+        thinking_hint = "输入 [bold]/thinking[/bold] 展开最近一次思考过程。"
+    else:
+        thinking_hint = "按 [bold]Ctrl+T[/bold] 展开最近一次思考过程。"
     _console.print(
         Panel.fit(
-            "输入任务开始；[bold]/help[/bold] 查看命令；[bold]/exit[/bold] 退出。",
+            "输入任务开始；[bold]/help[/bold] 查看命令；"
+            "[bold]/memory[/bold] 管理工作区记忆；[bold]/exit[/bold] 退出。\n"
+            + completion_hint
+            + "\n"
+            + thinking_hint
+            + "\n"
+            + memory_hint,
             title="Xi Coding Agent",
             border_style="cyan",
         )
     )
     while True:
         try:
-            task = Prompt.ask("\n[bold cyan]你[/bold cyan]", console=_console).strip()
+            if prompt_session is not None:
+                task = prompt_session.prompt("你 > ").strip()
+            else:
+                task = Prompt.ask("\n[bold cyan]你[/bold cyan]", console=_console).strip()
         except EOFError:
             task = "/exit"
+        except KeyboardInterrupt:
+            _console.print()
+            continue
         if not task:
             continue
         if task in {"/exit", "/quit", ":q"}:
             _console.print(Text(f"会话 trace: {trace_path}", style="dim"))
             return 0
         if task == "/help":
-            _console.print("直接输入任务；[bold]/memory[/bold] 管理工作区记忆；[bold]/reset[/bold] 清除对话上下文；[bold]/exit[/bold] 退出。")
+            shortcut = "Ctrl+T" if prompt_session is not None else "/thinking"
+            _console.print(
+                f"直接输入任务；[bold]{shortcut}[/bold] 展开最近一次思考过程；"
+                "[bold]/memory[/bold] 管理工作区记忆；"
+                "[bold]/reset[/bold] 清除对话上下文；[bold]/exit[/bold] 退出。"
+            )
             continue
         if task == "/memory" or task.startswith("/memory "):
             _interactive_memory_command(runtime, task[len("/memory") :].strip())
+            continue
+        if task == "/thinking":
+            if stream_renderer is not None and hasattr(stream_renderer, "show_last_thinking"):
+                stream_renderer.show_last_thinking()
+            else:
+                _console.print("当前会话没有可展开的思考过程。")
             continue
         if task == "/reset":
             runtime.reset_conversation()
