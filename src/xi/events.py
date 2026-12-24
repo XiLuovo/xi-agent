@@ -148,6 +148,16 @@ class JsonlSessionStore:
         self._handle = self.path.open("a", encoding="utf-8", newline="\n")
         self._on_append = on_append
         self._closed = False
+        self._provider_state = None
+
+    def save_provider_context(self, event: Event, messages) -> dict[str, Any] | None:
+        """Persist opaque state before appending its redacted referencing event."""
+        if self._closed:
+            raise RuntimeError("session store is closed")
+        if self._provider_state is None:
+            from .provider_state import ProviderStateStore
+            self._provider_state = ProviderStateStore(self.path)
+        return self._provider_state.save(event, messages)
 
     def append(self, event: Event) -> None:
         if self._closed:

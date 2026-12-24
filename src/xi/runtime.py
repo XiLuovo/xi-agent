@@ -45,9 +45,10 @@ from .executor import (
     ToolResultVerificationExecutor,
     VerificationExecutor,
 )
-from .models import Model, ModelResponse, ToolCall
+from .models import Model, ModelResponse, PROVIDER_CONTEXT_FIELDS, ToolCall
 from .memory import MemoryError, MemoryIndex, MemoryStore, memory_index_budget
 from .policy import Decision, DefaultPolicy, Policy, PolicyContext, PolicyDecision
+from .provider_state import ProviderStateError
 from .recall import (
     MAX_QUERY_CHARS,
     MAX_TOTAL_CHARS,
@@ -239,6 +240,7 @@ class AgentRuntime:
         self._worktree_created_emitted = False
         self._conversation: list[dict[str, Any]] = []
         self._conversation_meta: list[dict[str, Any]] = []
+        self._provider_context_identity: str | None = None
         self._session_id = session_id or uuid4().hex
         self._session_parent_id: str | None = None
         self._forked_from: dict[str, str] | None = None
@@ -258,7 +260,12 @@ class AgentRuntime:
     def reset_conversation(self) -> None:
         self._conversation.clear()
         self._conversation_meta.clear()
+        self._provider_context_identity = None
         self._last_compaction_fingerprint = None
+
+    def _check_provider_identity(self, expected: str | None) -> None:
+        if expected is not None and expected != getattr(self.model, "provider_context_identity", None):
+            raise ValueError("提供方续接状态属于另一模型或端点；请使用原连接配置，或新开会话")
 
     def restore_session(self, projection: SessionProjection) -> None:
         """Restore conversation and lineage from the current session store.
@@ -275,11 +282,13 @@ class AgentRuntime:
         stored_event_ids = {event.event_id for event in self.session_store.events}
         if projection.last_event_id not in stored_event_ids:
             raise ValueError("当前 session store 不包含待恢复 trace 的最后事件")
+        self._check_provider_identity(projection.provider_context_identity)
         self._conversation = deepcopy(list(projection.messages))
         self._conversation_meta = _ledger_for_messages(
             self._conversation,
             getattr(projection, "message_event_ids", ()),
         )
+        self._provider_context_identity = projection.provider_context_identity
         self._session_id = projection.session_id or projection.run_id
         self._session_parent_id = projection.last_event_id
         self._forked_from = None
@@ -312,11 +321,13 @@ class AgentRuntime:
             )
         if any(True for _event in self.session_store.events):
             raise ValueError("fork 必须写入空的新 trace")
+        self._check_provider_identity(projection.provider_context_identity)
         self._conversation = deepcopy(list(projection.messages))
         self._conversation_meta = _ledger_for_messages(
             self._conversation,
             getattr(projection, "message_event_ids", ()),
         )
+        self._provider_context_identity = projection.provider_context_identity
         self._session_id = uuid4().hex
         self._session_parent_id = None
         self._recovered_from = None
@@ -1003,6 +1014,7 @@ class AgentRuntime:
             *,
             parent_id: str | None = None,
             usage: Mapping[str, Any] | None = None,
+            provider_messages: Sequence[Mapping[str, Any]] | None = None,
         ) -> Event:
             payload = dict(payload or {})
             if event_type in {"run_finished", "run_failed"}:
@@ -1019,6 +1031,25 @@ class AgentRuntime:
                 payload=_json_safe(dict(payload or {})),
                 usage=_json_safe(dict(usage)) if usage else None,
             )
+            if provider_messages is not None and _has_provider_context(provider_messages):
+                self._check_provider_identity(self._provider_context_identity)
+                event.payload["provider_state_workspace"] = str(self.workspace)
+                identity = getattr(self.model, "provider_context_identity", None)
+                if identity is not None:
+                    event.payload["provider_context_identity"] = identity
+                save_state = getattr(self.session_store, "save_provider_context", None)
+                if save_state is not None:
+                    try:
+                        reference = save_state(event, provider_messages)
+                        if reference is not None:
+                            event.payload["provider_state_ref"] = reference
+                    except ProviderStateError:
+                        # Keep the response's usage receipt even when state
+                        # persistence fails, then stop before tool execution.
+                        event.payload["provider_state_unavailable"] = True
+                        self.session_store.append(event)
+                        run_events.append(event)
+                        raise
             self.session_store.append(event)
             run_events.append(event)
             return event
@@ -1029,6 +1060,10 @@ class AgentRuntime:
             nonlocal own_model_calls, last_model_event_id
             last_model_event_id = parent_id
             check_execution_active()
+            if _has_provider_context(messages):
+                self._check_provider_identity(self._provider_context_identity)
+            else:
+                self._provider_context_identity = None
             if self.max_model_calls is not None and own_model_calls >= self.max_model_calls:
                 raise BudgetExceeded("model_call_budget_exhausted", "达到当前 Agent 的模型调用上限")
             if budget is not None:
@@ -1044,14 +1079,18 @@ class AgentRuntime:
                     "message_event_ids": _message_event_ids(message_ledger, len(messages)),
                     "tool_count": len(definitions),
                     "messages": _trace_messages(messages, self.max_observation_chars),
+                    **({"provider_context_omitted": True} if _has_provider_context(messages) else {}),
                     "tools": [definition.get("function", {}).get("name", "") for definition in definitions],
                     **getattr(self.model, "trace_metadata", {}),
                 },
                 parent_id=parent_id,
+                provider_messages=messages,
             )
             last_model_event_id = request_event.event_id
             try:
                 response = ModelResponse.from_value(self.model.complete(messages, definitions))
+                if response.provider_context:
+                    self._provider_context_identity = getattr(self.model, "provider_context_identity", None)
                 return response, request_event
             except BaseException as exc:
                 failed_usage = getattr(exc, "usage", {}) or {}
@@ -1368,9 +1407,11 @@ class AgentRuntime:
                                     "message_event_ids": compacted_ids,
                                     "manifest": getattr(compaction, "manifest", None),
                                     "recall_available": self.recall_enabled,
+                                    **({"provider_context_omitted": True} if _has_provider_context(compaction.messages) else {}),
                                     "summary": compaction.summary,
                                 },
                                 parent_id=turn_parent_id,
+                                provider_messages=compaction.messages,
                             )
                             messages = [dict(message) for message in compaction.messages]
                             for meta in compacted_meta:
@@ -1414,9 +1455,12 @@ class AgentRuntime:
                             for call in response.tool_calls
                         ],
                         "finish_reason": response.finish_reason,
+                        **({"provider_context_keys": sorted(response.provider_context)} if response.provider_context else {}),
+                        **getattr(self.model, "trace_metadata", {}),
                     },
                     parent_id=request_event.event_id,
                     usage=response.usage,
+                    provider_messages=[_assistant_message(response)],
                 )
                 append_message(
                     _assistant_message(response),
@@ -1491,9 +1535,12 @@ class AgentRuntime:
                                         for call in retried.tool_calls
                                     ],
                                     "finish_reason": retried.finish_reason,
+                                    **({"provider_context_keys": sorted(retried.provider_context)} if retried.provider_context else {}),
+                                    **getattr(self.model, "trace_metadata", {}),
                                 },
                                 parent_id=retry_request.event_id,
                                 usage=retried.usage,
+                                provider_messages=[_assistant_message(retried)],
                             )
                             append_message(
                                 _assistant_message(retried),
@@ -2150,6 +2197,8 @@ class RuntimeToolExecutor:
 
 def _assistant_message(response: ModelResponse) -> dict[str, Any]:
     message: dict[str, Any] = {"role": "assistant", "content": response.text or ""}
+    message.update({key: value for key, value in response.provider_context.items()
+                    if key in PROVIDER_CONTEXT_FIELDS})
     if response.tool_calls:
         message["tool_calls"] = [
             {
@@ -2365,10 +2414,14 @@ def _clip(value: Any, limit: int) -> str:
     return text[: max(limit - 24, 0)] + "…[已截断]"
 
 
+def _has_provider_context(messages: Sequence[Mapping[str, Any]]) -> bool:
+    return any(any(key in message for key in PROVIDER_CONTEXT_FIELDS) for message in messages)
+
+
 def _trace_messages(messages: Sequence[Mapping[str, Any]], limit: int) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     for message in messages:
-        copied = dict(message)
+        copied = {key: value for key, value in message.items() if key not in PROVIDER_CONTEXT_FIELDS}
         if "content" in copied:
             copied["content"] = _clip(copied["content"], limit)
         result.append(_json_safe(copied))

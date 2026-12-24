@@ -8,12 +8,13 @@ the latest model context or how tool results are represented as chat messages.
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
-from typing import Any, Literal, Mapping
+from typing import Any, Callable, Literal, Mapping
 
 from .events import Event
+from .provider_state import ProviderStateError, ProviderStateStore
 from .replay import ReplayError, load_trace
 
 
@@ -44,7 +45,7 @@ class SessionProjection:
     # new run_id while keeping the Session identity stable.
     run_id: str
     workspace: Path
-    messages: tuple[dict[str, Any], ...]
+    messages: tuple[dict[str, Any], ...] = field(repr=False)
     last_event_id: str
     context_strategy: str
     turns: int
@@ -53,6 +54,7 @@ class SessionProjection:
     session_id: str = ""
     recovery: RecoveryPoint | None = None
     context_budget_chars: int | None = None
+    provider_context_identity: str | None = None
     # v1.1 Message Ledger checkpoint: index-aligned source event ids for the
     # projected messages.  Empty when the checkpoint predates the ledger or
     # when tail reconstruction changed the message count.
@@ -136,13 +138,32 @@ def project_session(
             "trace 未保存可用的模型上下文检查点，无法恢复模型上下文"
         )
 
-    messages = _project_messages_from_checkpoint(
-        selected_events,
-        checkpoint_index=checkpoint_index,
-        checkpoint_event=checkpoint_event,
-        run_id=final_event.run_id,
-        require_response=recovery_state is None,
-    )
+    identities: set[str] = set()
+
+    def restore_state(event, messages):
+        if event.payload.get("provider_state_ref"):
+            scope = event.payload.get("provider_state_workspace")
+            if not isinstance(scope, str) or Path(scope).expanduser().resolve() != workspace:
+                raise ProviderStateError("提供方续接状态与工作区不匹配，拒绝恢复")
+        restored = ProviderStateStore(trace.source).restore(event, messages)
+        identity = event.payload.get("provider_context_identity")
+        if event.payload.get("provider_state_ref") and isinstance(identity, str) and identity:
+            identities.add(identity)
+        return restored
+
+    try:
+        messages = _project_messages_from_checkpoint(
+            selected_events,
+            checkpoint_index=checkpoint_index,
+            checkpoint_event=checkpoint_event,
+            run_id=final_event.run_id,
+            require_response=recovery_state is None,
+            restore_state=restore_state,
+        )
+    except ProviderStateError as exc:
+        raise SessionProjectionError(str(exc)) from None
+    if len(identities) > 1:
+        raise SessionProjectionError("检查点包含不兼容的提供方续接状态，拒绝恢复")
 
     target_started_events = [
         event for event in started_events if event.run_id == final_event.run_id
@@ -189,6 +210,7 @@ def project_session(
             else None
         ),
         context_budget_chars=context_budget_chars,
+        provider_context_identity=next(iter(identities), None),
         message_event_ids=message_event_ids,
     )
 
@@ -269,13 +291,14 @@ def _project_messages_from_checkpoint(
     checkpoint_event: Event,
     run_id: str,
     require_response: bool,
+    restore_state: Callable,
 ) -> list[dict[str, Any]]:
     raw_messages = checkpoint_event.payload.get("messages")
     if not isinstance(raw_messages, list):
         raise SessionProjectionError(
             "安全检查点缺少完整 messages，无法恢复模型上下文"
         )
-    messages = _normalize_messages(raw_messages)
+    messages = restore_state(checkpoint_event, _normalize_messages(raw_messages))
     tail = [event for event in events[checkpoint_index + 1 :] if event.run_id == run_id]
     # A compaction checkpoint is itself a complete model snapshot.  Runtime
     # emits it immediately before the next request, so an interruption here
@@ -366,7 +389,7 @@ def _project_messages_from_checkpoint(
                 "同一 assistant 响应的工具调用仅部分完成；"
                 "无法在保留已完成副作用的同时构造合法模型上下文"
             )
-        messages.append(_assistant_message(response.payload))
+        messages.extend(restore_state(response, [_assistant_message(response.payload)]))
         for call_id in call_ids:
             messages.append(
                 {
@@ -378,7 +401,7 @@ def _project_messages_from_checkpoint(
     else:
         if finished_by_call:
             raise SessionProjectionError("assistant 未声明工具调用，但 trace 包含 tool_finished")
-        messages.append(_assistant_message(response.payload))
+        messages.extend(restore_state(response, [_assistant_message(response.payload)]))
 
     for event in after_response:
         payload = event.payload

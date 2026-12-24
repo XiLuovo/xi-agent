@@ -12,6 +12,8 @@ htmlcov/
 .env
 .env.*
 !.env.example
+*.provider-state/
+provider-state.key
 .venv/
 
 # Xi/Codex 本地运行数据

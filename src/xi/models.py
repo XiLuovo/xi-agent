@@ -8,10 +8,20 @@ adapter makes the same loop deterministic for tests and benchmark fixtures.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 import json
 import os
 from typing import Any, Callable, Mapping, Protocol, Sequence
 from uuid import uuid4
+
+
+PROVIDER_CONTEXT_FIELDS = ("reasoning", "reasoning_content")
+
+
+def continuation_identity(model: str, base_url: str | None) -> str:
+    """Bind opaque state to model/endpoint, independently of profile/key rotation."""
+    value = [model, (base_url or "https://api.openai.com/v1").rstrip("/")]
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 @dataclass(slots=True)
@@ -69,6 +79,8 @@ class ModelResponse:
     tool_calls: list[ToolCall] = field(default_factory=list)
     usage: dict[str, Any] = field(default_factory=dict)
     finish_reason: str | None = None
+    # Opaque provider continuation state; never display or persist its body.
+    provider_context: dict[str, str] = field(default_factory=dict, repr=False)
 
     @classmethod
     def from_value(cls, value: Any) -> "ModelResponse":
@@ -116,6 +128,8 @@ class ModelResponse:
             tool_calls=calls,
             usage=dict(usage) if isinstance(usage, Mapping) else {},
             finish_reason=value.get("finish_reason"),
+            provider_context={key: item for key, item in (value.get("provider_context") or {}).items()
+                              if key in PROVIDER_CONTEXT_FIELDS and isinstance(item, str)},
         )
 
 
@@ -222,6 +236,10 @@ class OpenAICompatibleModel:
         self._client = client
 
     @property
+    def provider_context_identity(self) -> str:
+        return continuation_identity(self.model, self.base_url)
+
+    @property
     def worst_case_seconds(self) -> float:
         """Upper bound on one ``complete`` call, retries included.
 
@@ -303,6 +321,7 @@ class OpenAICompatibleModel:
             tool_calls=calls,
             usage=payload["usage"],
             finish_reason=payload["finish_reason"],
+            provider_context=payload["provider_context"],
         )
 
 
@@ -368,6 +387,7 @@ def _normalize_chat_completion(value: Any) -> dict[str, Any]:
         "tool_calls": calls,
         "usage": usage if isinstance(usage, Mapping) else {},
         "finish_reason": choice.get("finish_reason"),
+        "provider_context": {key: message[key] for key in PROVIDER_CONTEXT_FIELDS if isinstance(message.get(key), str)},
     }
 
 
