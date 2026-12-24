@@ -687,12 +687,26 @@ def _relative_time(first: datetime | None, current: Any) -> str:
     return f"[{seconds:8.3f}s]"
 
 
+_PUBLIC_COUNTERS = frozenset({
+    "input_tokens", "before_input_tokens", "after_input_tokens", "context_window_tokens",
+    "output_limit", "output_tokens", "prompt_tokens", "completion_tokens", "total_tokens",
+    "cached_tokens", "reasoning_tokens",
+})
+
+
 def _redact_value(value: Any) -> Any:
     if isinstance(value, Mapping):
         result: dict[str, Any] = {}
         for key, item in value.items():
             key_text = str(key)
-            result[key_text] = "<redacted>" if _SECRET_KEY_RE.search(key_text) else _redact_value(item)
+            public_counter = (
+                key_text in _PUBLIC_COUNTERS and isinstance(item, int)
+                and not isinstance(item, bool) and item >= 0
+            )
+            if _SECRET_KEY_RE.search(key_text) and not public_counter:
+                result[key_text] = "<redacted>"
+            else:
+                result[key_text] = _redact_value(item)
         return result
     if isinstance(value, list):
         return [_redact_value(item) for item in value]
