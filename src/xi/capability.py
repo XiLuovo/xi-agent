@@ -51,11 +51,14 @@ class CapabilityState(str, Enum):
 
 READONLY_TOOLS = frozenset({"read_file", "search_code"})
 SIDE_EFFECT_TOOLS = frozenset({"apply_patch", "run_command"})
+MEMORY_WRITE_TOOLS = frozenset({"remember"})
 WORKSPACE_MUTATION = "workspace_mutation"
+MEMORY_WRITE = "memory_write"
 
 AUTHORIZATION_NONE = "none"
 AUTHORIZATION_EXPLICIT_MODE = "explicit_mode"
 AUTHORIZATION_USER_APPROVAL = "user_approval"
+AUTHORIZATION_MEMORY_MODE = "memory_write_mode"
 
 
 def normalize_mode(mode: str | TaskMode | None) -> TaskMode:
@@ -133,9 +136,11 @@ class RunCapability:
     state: CapabilityState = CapabilityState.READONLY
     side_effects_authorized: bool = False
     authorization_source: str = AUTHORIZATION_NONE
+    memory_write_authorized: bool = False
+    memory_write_source: str = AUTHORIZATION_NONE
 
     @classmethod
-    def start(cls, mode: str | TaskMode) -> "RunCapability":
+    def start(cls, mode: str | TaskMode, *, memory_write: bool = False) -> "RunCapability":
         mode = normalize_mode(mode)
         if mode is TaskMode.IMPLEMENT:
             return cls(
@@ -143,8 +148,18 @@ class RunCapability:
                 state=CapabilityState.SIDE_EFFECTS_ALLOWED,
                 side_effects_authorized=True,
                 authorization_source=AUTHORIZATION_EXPLICIT_MODE,
+                memory_write_authorized=memory_write,
+                memory_write_source=(
+                    AUTHORIZATION_MEMORY_MODE if memory_write else AUTHORIZATION_NONE
+                ),
             )
-        return cls(mode=mode)
+        return cls(
+            mode=mode,
+            memory_write_authorized=memory_write,
+            memory_write_source=(
+                AUTHORIZATION_MEMORY_MODE if memory_write else AUTHORIZATION_NONE
+            ),
+        )
 
     def escalate(self, source: str) -> None:
         """Unlock side effects for the remainder of the current Run."""
@@ -161,14 +176,21 @@ class RunCapability:
             "capability_state": self.state.value,
             "side_effects_authorized": self.side_effects_authorized,
             "authorization_source": self.authorization_source,
+            **({
+                "memory_write_authorized": self.memory_write_authorized,
+                "memory_write_source": self.memory_write_source,
+            } if self.memory_write_authorized else {}),
         }
 
 
 __all__ = [
     "AUTHORIZATION_EXPLICIT_MODE",
+    "AUTHORIZATION_MEMORY_MODE",
     "AUTHORIZATION_NONE",
     "AUTHORIZATION_USER_APPROVAL",
     "CapabilityState",
+    "MEMORY_WRITE",
+    "MEMORY_WRITE_TOOLS",
     "READONLY_TOOLS",
     "RunCapability",
     "SIDE_EFFECT_TOOLS",

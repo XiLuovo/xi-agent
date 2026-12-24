@@ -4,6 +4,8 @@ from .builtin import (
     ReadFileTool,
     RunCommandTool,
     SearchCodeTool,
+    ReadMemoryTool,
+    RememberTool,
     default_tools,
 )
 
@@ -17,5 +19,7 @@ __all__ = [
     "SearchCodeTool",
     "ApplyPatchTool",
     "RunCommandTool",
+    "ReadMemoryTool",
+    "RememberTool",
     "default_tools",
 ]

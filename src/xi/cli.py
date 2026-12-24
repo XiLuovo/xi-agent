@@ -101,6 +101,50 @@ _console = Console()
 _error_console = Console(stderr=True)
 
 
+_HELP_TEXT = """Xi 常用命令
+
+开始
+  xi                          交互模式
+  xi "任务"                    直接跑一个任务
+  xi -p "任务"                 一次性执行后退出
+  xi resume <trace.jsonl>      继续会话
+  xi replay <trace.jsonl>      回放
+
+记忆
+  xi memory                    管理工作区记忆
+  xi memory list               看当前会注入什么
+  xi memory pending            看模型写入的候选
+  xi memory approve <id>       批准候选，进入索引
+  xi memory reject <id>        拒绝候选
+  xi memory add                交互式添加一条
+  xi memory show <id>          看一条正文
+  xi memory path               看记忆目录
+  xi memory reindex            重建 MEMORY.md
+  xi memory rebuild            从 events.jsonl 重建 topics
+  xi memory consolidate        检查过期/重复（默认只报告）
+  （启动时加 --memory=read 才会注入；模型写入用 --memory=write）
+
+目标
+  xi goal create "描述"         创建跨 Run 的持久目标
+  xi goal run <id>              在持久隔离 worktree 中开始目标
+  xi goal resume <id>           在同一 worktree 从最近 Trace 续接
+  xi goal show <id>             查看状态与关联 Run
+  xi goal list                  列出当前工作区目标
+  xi goal complete <id>         人工确认完成
+  xi goal cancel <id>           取消目标
+
+常用开关
+  --memory=read                开启只读记忆
+  --memory=write               开启模型写入候选（需审核）
+  --context-budget-chars N     开启上下文压缩
+  --mode implement             允许改代码/跑命令
+
+更多
+  xi --help                    完整参数
+  xi help memory               记忆详细说明
+"""
+
+
 _MEMORY_HELP_TEXT = """工作区记忆
 
   xi memory                    显示本帮助
@@ -118,6 +162,8 @@ _MEMORY_HELP_TEXT = """工作区记忆
 rebuild 对 M2b 之前的旧目录要用 --memory-from-topics 导入事件；
 consolidate 真正执行拒绝/标记 stale 要加 --memory-apply。
 
+启动时加 --memory=read 才会把索引注入模型。
+模型写入要加 --memory=write；写入的是候选，默认不进索引，需 approve。
 记忆默认放在工作区外的本地状态目录；同一 git 仓库的 worktree 共用。
 仓库内的 .xi/memory 按 source=repo 处理，不会注入，也读不到。
 """
@@ -145,6 +191,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="xi",
         description="Xi：在受限工作区内搜索、修改并验证代码的 Python Coding Agent",
+        epilog="常用：xi help；记忆：xi memory；完整参数：xi --help",
     )
     parser.add_argument("command", nargs="?", help="可直接写任务，或使用 run 子命令")
     parser.add_argument("command_args", nargs="*", help="run 子命令后的任务文本")
@@ -191,6 +238,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--context-budget-chars",
         type=int,
         help="显式启用上下文压缩的字符预算；默认关闭（不是 token 计数）",
+    )
+    parser.add_argument(
+        "--memory",
+        choices=("off", "read", "write"),
+        default="off",
+        help=(
+            "工作区记忆：off 关闭；read 注入只读索引并注册 read_memory；"
+            "write 额外注册 remember（只写候选，需人工 approve）。默认 off"
+        ),
     )
     parser.add_argument(
         "--memory-from-topics",
@@ -483,6 +539,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--worktree 当前只支持新的普通任务，不支持 resume/fork/replay")
     if args.command == "replay":
         return _run_replay_command(parser, args)
+    if args.command == "help":
+        return _run_help_command(parser, args)
     if args.command == "memory":
         return _run_memory_command(parser, args)
     load_dotenv(dotenv_path=Path.cwd() / ".env", override=False)
@@ -502,6 +560,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         prompt = args.prompt if args.prompt is not None else args.task
     else:
         prompt = _resolve_prompt(args)
+    if args.memory == "write":
+        if args.mode in {"plan", "answer"}:
+            parser.error("--memory=write 不能与 plan/answer 模式一起使用")
+        if prompt is not None and args.mode != "implement":
+            parser.error("headless 写入记忆需要同时使用 --memory=write --mode implement")
     if args.json and prompt is None:
         parser.error("--json/--jsonl 仅用于一次性 headless 任务")
     source_workspace = (
@@ -655,6 +718,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             auto_approve=args.auto_approve,
             approval_callback=_approval_prompt,
             context_budget_chars=context_budget_chars,
+            memory=args.memory,
             workspace_metadata=(
                 worktree_record.summary() if worktree_record else goal_workspace_metadata
             ),
@@ -1074,6 +1138,20 @@ def _prepare_goal_command(parser: argparse.ArgumentParser, args: argparse.Namesp
     return store, goal_id, action
 
 
+def _run_help_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    topic = args.command_args[0] if args.command_args else ""
+    if not topic:
+        print(_HELP_TEXT)
+        return 0
+    if topic == "memory":
+        print(_MEMORY_HELP_TEXT)
+        return 0
+    if topic == "all":
+        print(build_parser().format_help())
+        return 0
+    parser.error("help 只支持 memory 或 all；完整参数用 xi --help")
+
+
 def _run_memory_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     load_dotenv(dotenv_path=Path.cwd() / ".env", override=False)
     action = args.command_args[0] if args.command_args else "help"
@@ -1463,6 +1541,106 @@ def _approval_prompt(tool_name, arguments, _decision) -> bool:
     return Confirm.ask("允许执行？", default=False, console=_console)
 
 
+def _interactive_memory_command(runtime: AgentRuntime, argument: str) -> None:
+    store = getattr(runtime, "memory_store", None)
+    if store is None:
+        _console.print(
+            "当前会话未开启工作区记忆。启动时加 [bold]--memory=read[/bold]，"
+            "再输入 [bold]/memory[/bold] 管理。"
+        )
+        return
+    action = argument.strip()
+    if not action or action == "help":
+        _console.print(_MEMORY_HELP_TEXT)
+        return
+    if action == "path":
+        _console.print(str(store.directory))
+        return
+    if action == "list":
+        lines = store.format_lines()
+        _console.print("\n".join(lines) if lines else "没有会被注入的工作区记忆。")
+        return
+    if action == "pending":
+        lines = store.pending_lines()
+        _console.print("\n".join(lines) if lines else "没有待审的模型记忆候选。")
+        return
+    if action == "rebuild":
+        try:
+            report = store.rebuild()
+        except MemoryError as exc:
+            _console.print(f"重建失败：{exc}")
+            return
+        _console.print(
+            f"重建完成：{report['items']} 条，{report['events']} 个事件，"
+            f"删除孤儿 topic {report['removed']} 个。"
+        )
+        return
+    if action == "consolidate":
+        try:
+            report = store.consolidate()
+        except MemoryError as exc:
+            _console.print(f"巩固检查失败：{exc}")
+            return
+        _console.print(
+            f"过期候选：{', '.join(report['stale_candidates']) or '无'}；"
+            f"过期 active：{', '.join(report['stale_active']) or '无'}。"
+        )
+        _console.print("要执行清理，请在命令行运行：xi memory consolidate --memory-apply")
+        return
+    if action.startswith("approve "):
+        item_id = action[8:].strip()
+        try:
+            item = store.approve(item_id) if item_id else None
+        except MemoryError as exc:
+            _console.print(f"批准失败：{exc}")
+            return
+        if item is None:
+            _console.print("用法：/memory approve <id>")
+            return
+        _console.print(f"已批准 {item.id}；新索引在下一个会话生效。")
+        return
+    if action.startswith("reject "):
+        item_id = action[7:].strip()
+        try:
+            item = store.reject(item_id) if item_id else None
+        except MemoryError as exc:
+            _console.print(f"拒绝失败：{exc}")
+            return
+        if item is None:
+            _console.print("用法：/memory reject <id>")
+            return
+        _console.print(f"已拒绝 {item.id}。")
+        return
+    if action == "reindex":
+        count = store.reindex()
+        _console.print(f"已重建 MEMORY.md（{count} 条 active 索引条目）。")
+        return
+    if action.startswith("show "):
+        item_id = action[5:].strip()
+        item = store.get(item_id) if item_id else None
+        if item is None:
+            _console.print(f"找不到记忆条目: {item_id or '(缺少 id)'}")
+            return
+        _console.print(store.render_entry(item))
+        return
+    if action == "add":
+        try:
+            item = _memory_add_wizard(store)
+        except (EOFError, KeyboardInterrupt):
+            _console.print("已取消。")
+            return
+        except MemoryError as exc:
+            _console.print(f"添加失败：{exc}")
+            return
+        store.reindex()
+        _console.print(f"已添加 {item.id}；新索引在下一个会话生效。")
+        return
+    _console.print(
+        "用法：/memory [list|pending|path|reindex|rebuild|consolidate|"
+        "show <id>|add|approve <id>|reject <id>]"
+    )
+
+
 def _interactive_loop(runtime: AgentRuntime, trace_path: Path) -> int:
     _console.print(
         Panel.fit(
@@ -1482,7 +1660,10 @@ def _interactive_loop(runtime: AgentRuntime, trace_path: Path) -> int:
             _console.print(Text(f"会话 trace: {trace_path}", style="dim"))
             return 0
         if task == "/help":
-            _console.print("直接输入任务；[bold]/reset[/bold] 清除对话上下文；[bold]/exit[/bold] 退出。")
+            _console.print("直接输入任务；[bold]/memory[/bold] 管理工作区记忆；[bold]/reset[/bold] 清除对话上下文；[bold]/exit[/bold] 退出。")
+            continue
+        if task == "/memory" or task.startswith("/memory "):
+            _interactive_memory_command(runtime, task[len("/memory") :].strip())
             continue
         if task == "/reset":
             runtime.reset_conversation()

@@ -44,6 +44,7 @@ from .executor import (
     VerificationExecutor,
 )
 from .models import Model, ModelResponse, ToolCall
+from .memory import MemoryError, MemoryIndex, MemoryStore, memory_index_budget
 from .policy import Decision, DefaultPolicy, Policy, PolicyContext, PolicyDecision
 from .session import SessionProjection
 from .tools import ToolExecutor, ToolRegistry, ToolResult, default_tools
@@ -101,6 +102,7 @@ class AgentRuntime:
         session_id: str | None = None,
         context_budget_chars: int | None = None,
         compactor: ContextCompactor | None = None,
+        memory: str = "off",
         workspace_metadata: Mapping[str, Any] | None = None,
         patch_reviewer: Any | None = None,
         completion_rejection_budget: int = 3,
@@ -121,15 +123,6 @@ class AgentRuntime:
         # Run mode is always re-derived at ``run()`` start, so Resume/Fork never
         # silently inherit a previous escalation (v1 resets per Run by design).
         self.mode = normalize_mode(mode)
-        if tools is None:
-            self.tools = default_tools()
-        elif isinstance(tools, ToolRegistry):
-            self.tools = tools
-        else:
-            self.tools = ToolRegistry(list(tools))
-        for additional_tool in additional_tools:
-            self.tools.register(additional_tool)
-        self.additional_readonly_tools = frozenset(additional_readonly_tools)
         self.executor = executor if executor is not None else RestrictedLocalExecutor(self.workspace)
         self.policy = policy if policy is not None else DefaultPolicy()
         self.session_store = (
@@ -155,6 +148,34 @@ class AgentRuntime:
         self.context_budget_chars = _budget(
             context_budget_chars, "context_budget_chars", minimum=1, allow_none=True
         )
+        self.memory_mode = _memory_mode(memory)
+        self.memory_write_enabled = self.memory_mode == "write"
+        self.memory_enabled = self.memory_mode in {"read", "write"}
+        self.memory_store = (
+            MemoryStore(self.workspace) if self.memory_enabled else None
+        )
+        if tools is None:
+            self.tools = default_tools(
+                memory=self.memory_enabled,
+                memory_write=self.memory_write_enabled,
+            )
+        elif isinstance(tools, ToolRegistry):
+            self.tools = tools
+        else:
+            self.tools = ToolRegistry(list(tools))
+        for additional_tool in additional_tools:
+            self.tools.register(additional_tool)
+        self.additional_readonly_tools = frozenset(additional_readonly_tools)
+        if self.memory_enabled and not any(
+            definition.get("function", {}).get("name") == "read_memory"
+            for definition in self.tools.definitions()
+        ):
+            self.memory_enabled = False
+        if self.memory_write_enabled and not any(
+            definition.get("function", {}).get("name") == "remember"
+            for definition in self.tools.definitions()
+        ):
+            self.memory_write_enabled = False
         self.compactor = compactor if compactor is not None else DeterministicCompactor()
         self.workspace_metadata = _json_safe(dict(workspace_metadata or {}))
         self.completion_rejection_budget = _budget(
@@ -263,6 +284,174 @@ class AgentRuntime:
             "event_id": projection.last_event_id,
         }
 
+    def _run_memory_read(
+        self,
+        arguments: Mapping[str, Any],
+        *,
+        emit: Callable[..., Event],
+    ) -> ToolResult:
+        if set(arguments) - {"id"}:
+            raise ValueError("read_memory 包含未支持的参数")
+        item_id = arguments.get("id")
+        if not isinstance(item_id, str) or not item_id.strip():
+            raise ValueError("id 不能为空")
+        item_id = item_id.strip()
+        if len(item_id) > 120:
+            raise ValueError("id 不能超过 120 字符")
+        if self.memory_store is None:
+            return ToolResult(
+                output=json.dumps(
+                    {"id": item_id, "error": "memory_disabled"},
+                    ensure_ascii=False,
+                ),
+                success=False,
+            )
+        item = self.memory_store.get(item_id)
+        if item is None or not item.index_eligible:
+            return ToolResult(
+                output=json.dumps(
+                    {"id": item_id, "error": "memory_not_found"},
+                    ensure_ascii=False,
+                ),
+                success=False,
+            )
+        emit(
+            "memory_read",
+            {
+                "id": item.id,
+                "text_sha256": hashlib.sha256(item.text.encode("utf-8")).hexdigest(),
+                "status": item.status,
+                "source": item.source,
+                "evidence": item.evidence,
+            },
+        )
+        return ToolResult(
+            output=self.memory_store.render_entry(item),
+            metadata={"id": item.id, "kind": item.kind},
+        )
+
+    def _run_remember(
+        self,
+        arguments: Mapping[str, Any],
+        *,
+        emit: Callable[..., Event],
+    ) -> ToolResult:
+        allowed = {
+            "kind",
+            "text",
+            "slot",
+            "supersedes",
+            "paths",
+            "applies_when",
+            "source_event_ids",
+        }
+        if set(arguments) - allowed:
+            raise ValueError("remember 包含未支持的参数")
+        kind = arguments.get("kind")
+        if kind not in {"command", "constraint", "decision", "pitfall", "fact"}:
+            raise ValueError("kind 必须是 command/constraint/decision/pitfall/fact")
+        text = arguments.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("text 不能为空")
+        if len(text.encode("utf-8")) > 4_096:
+            raise ValueError("text 不能超过 4096 字节")
+        slot = arguments.get("slot") or ""
+        supersedes = arguments.get("supersedes") or ""
+        applies_when = arguments.get("applies_when") or ""
+        if not isinstance(slot, str) or len(slot) > 64:
+            raise ValueError("slot 必须是最多 64 字符的文本")
+        if not isinstance(supersedes, str) or len(supersedes) > 64:
+            raise ValueError("supersedes 必须是最多 64 字符的文本")
+        if not isinstance(applies_when, str) or len(applies_when) > 300:
+            raise ValueError("applies_when 必须是最多 300 字符的文本")
+        raw_paths = arguments.get("paths") or []
+        if (
+            not isinstance(raw_paths, list)
+            or len(raw_paths) > 16
+            or any(not isinstance(value, str) or len(value) > 200 for value in raw_paths)
+        ):
+            raise ValueError("paths 必须是最多 16 个、每个最多 200 字符的文本")
+        raw_event_ids = arguments.get("source_event_ids") or []
+        if (
+            not isinstance(raw_event_ids, list)
+            or len(raw_event_ids) > 8
+            or any(not isinstance(value, str) or not value for value in raw_event_ids)
+        ):
+            raise ValueError("source_event_ids 必须是最多 8 个非空字符串")
+        if self.memory_store is None or not self.memory_write_enabled:
+            return ToolResult(
+                output=json.dumps(
+                    {"error": "memory_write_disabled", "message": "当前未开启工作区记忆写入"},
+                    ensure_ascii=False,
+                ),
+                success=False,
+            )
+        if raw_event_ids:
+            known = {event.event_id for event in self.session_store.events}
+            unknown = [value for value in raw_event_ids if value not in known]
+            if unknown:
+                return ToolResult(
+                    output=json.dumps(
+                        {
+                            "error": "unknown_source_event",
+                            "message": "source_event_ids 必须来自当前 Trace",
+                            "unknown": unknown,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    success=False,
+                )
+        item_id = f"{kind}-{hashlib.sha256((kind + chr(10) + text).encode('utf-8')).hexdigest()[:8]}"
+        source_trace = str(getattr(self.session_store, "path", "")) or ""
+        try:
+            item = self.memory_store.remember(
+                item_id=item_id,
+                kind=kind,
+                text=text,
+                slot=slot,
+                supersedes=supersedes,
+                paths=raw_paths,
+                applies_when=applies_when,
+                source_trace=source_trace,
+                source_event_ids=raw_event_ids,
+            )
+        except MemoryError as exc:
+            emit(
+                "memory_rejected",
+                {"kind": kind, "reason": str(exc), "source": "model"},
+            )
+            return ToolResult(
+                output=json.dumps(
+                    {"error": "memory_write_failed", "message": str(exc)},
+                    ensure_ascii=False,
+                ),
+                success=False,
+            )
+        emit(
+            "memory_written",
+            {
+                "id": item.id,
+                "kind": item.kind,
+                "status": item.status,
+                "source": item.source,
+                "evidence": item.evidence,
+                "text_sha256": hashlib.sha256(item.text.encode("utf-8")).hexdigest(),
+                "source_event_ids": list(item.source_event_ids),
+            },
+        )
+        return ToolResult(
+            output=json.dumps(
+                {
+                    "id": item.id,
+                    "status": item.status,
+                    "indexed": False,
+                    "message": "已写入候选；用 xi memory pending 查看，用 xi memory approve <id> 提升后才进入索引。",
+                },
+                ensure_ascii=False,
+            ),
+            metadata={"id": item.id, "kind": item.kind, "status": item.status},
+        )
+
     def close(self) -> None:
         self.session_store.close()
 
@@ -294,17 +483,35 @@ class AgentRuntime:
         # Every user turn is a distinct Run. Resume/Recovery reuse the Session
         # identity and prior event; the first Fork Run starts a new causal root.
         run_id = uuid4().hex
-        run_capability = RunCapability.start(self.mode)
+        run_capability = RunCapability.start(
+            self.mode,
+            memory_write=self.memory_write_enabled,
+        )
         session_parent_id = self._session_parent_id if is_session_run else None
         run_events: list[Event] = []
+        optional_readonly = set()
+        if self.memory_enabled:
+            optional_readonly.add("read_memory")
         visible_tool_filter = tool_filter_for_mode(
             run_capability.mode,
             is_interactive,
-            additional_readonly_tools=self.additional_readonly_tools,
+            additional_readonly_tools=self.additional_readonly_tools | optional_readonly,
         )
 
         def visible_definitions() -> list[Mapping[str, Any]]:
             definitions = self.tools.definitions()
+            if not self.memory_enabled:
+                definitions = [
+                    definition
+                    for definition in definitions
+                    if definition.get("function", {}).get("name") != "read_memory"
+                ]
+            if not self.memory_write_enabled:
+                definitions = [
+                    definition
+                    for definition in definitions
+                    if definition.get("function", {}).get("name") != "remember"
+                ]
             if visible_tool_filter is None:
                 return definitions
             return [
@@ -387,6 +594,7 @@ class AgentRuntime:
         context_strategy = _adapter_name(self.context_builder, attribute="strategy")
         completion_contract_name = _adapter_name(self.completion_contract)
         context_error: Exception | None = None
+        memory_index: MemoryIndex | None = None
         try:
             if continue_session and self._conversation:
                 messages = [dict(item) for item in self._conversation]
@@ -399,6 +607,15 @@ class AgentRuntime:
                 system = self.context_builder.build(task, self.workspace)
                 if self.experience is not None:
                     system = system + "\n\n" + self.experience.render()
+                if self.memory_enabled and self.memory_store is not None:
+                    try:
+                        memory_index = self.memory_store.render_index_details(
+                            max_bytes=memory_index_budget()
+                        )
+                    except MemoryError:
+                        memory_index = None
+                    if memory_index is not None and memory_index.text:
+                        system = system + "\n\n" + memory_index.text
                 messages = [{"role": "system", "content": system}]
                 context_characters = len(system)
         except Exception as exc:
@@ -415,6 +632,17 @@ class AgentRuntime:
             "context_strategy": context_strategy,
             "context_characters": context_characters,
             "completion_contract": completion_contract_name,
+            "memory_mode": self.memory_mode,
+            "memory_available": bool(memory_index and memory_index.text),
+            "memory_write_available": self.memory_write_enabled,
+            "memory_index_sha256": (
+                memory_index.sha256 if memory_index and memory_index.text else None
+            ),
+            "workspace_id": (
+                self.memory_store.workspace_id
+                if self.memory_enabled and self.memory_store is not None
+                else None
+            ),
             "session_continued": bool(
                 is_session_run and self._conversation and not is_fork_run
             ),
@@ -462,6 +690,22 @@ class AgentRuntime:
                 parent_id=started.event_id,
             )
             self._worktree_created_emitted = True
+        if memory_index is not None and memory_index.text:
+            emit(
+                "memory_injected",
+                {
+                    "ids": list(memory_index.ids),
+                    "chars": len(memory_index.text),
+                    "sha256": memory_index.sha256,
+                    "omitted": dict(memory_index.omitted),
+                    "workspace_id": (
+                        self.memory_store.workspace_id
+                        if self.memory_store is not None
+                        else None
+                    ),
+                },
+                parent_id=started.event_id,
+            )
         if is_fork_run:
             self._forked_from = None
         if recovered_from is not None:
@@ -831,6 +1075,7 @@ class AgentRuntime:
                         max_steps=self.max_steps,
                         mode=run_capability.mode.value,
                         side_effects_authorized=run_capability.side_effects_authorized,
+                        memory_write_authorized=run_capability.memory_write_authorized,
                     )
                     decision = self.policy.decide(call.name, call.arguments, context)
                     policy_event = emit(
@@ -938,7 +1183,18 @@ class AgentRuntime:
                             parent_id=policy_event.event_id,
                         )
                         try:
-                            result = self.tools.invoke(call.name, self.executor, call.arguments)
+                            executor = RuntimeToolExecutor(
+                                self.executor,
+                                (lambda arguments: self._run_memory_read(
+                                    arguments,
+                                    emit=emit,
+                                )) if self.memory_enabled else None,
+                                (lambda arguments: self._run_remember(
+                                    arguments,
+                                    emit=emit,
+                                )) if self.memory_write_enabled else None,
+                            )
+                            result = self.tools.invoke(call.name, executor, call.arguments)
                             result = _normalize_tool_result(result)
                         except Exception as exc:
                             result = ToolResult(output=f"工具异常: {exc}", success=False, error=str(exc))
@@ -1234,6 +1490,30 @@ class AgentRuntime:
         )
 
 
+class RuntimeToolExecutor:
+    """Route runtime-owned tools while retaining the selected file executor."""
+
+    def __init__(
+        self, base: ToolExecutor,
+        read_memory: Callable[[Mapping[str, Any]], ToolResult] | None = None,
+        remember: Callable[[Mapping[str, Any]], ToolResult] | None = None,
+    ) -> None:
+        self.base = base
+        self.read_memory = read_memory
+        self.remember = remember
+
+    def execute(self, tool_name: str, arguments: Mapping[str, Any]) -> ToolResult:
+        if tool_name == "read_memory":
+            if self.read_memory is None:
+                raise ValueError("当前 Runtime 未启用工作区记忆")
+            return self.read_memory(arguments)
+        if tool_name == "remember":
+            if self.remember is None:
+                raise ValueError("当前 Runtime 未启用工作区记忆写入")
+            return self.remember(arguments)
+        return self.base.execute(tool_name, arguments)
+
+
 def _assistant_message(response: ModelResponse) -> dict[str, Any]:
     message: dict[str, Any] = {"role": "assistant", "content": response.text or ""}
     if response.tool_calls:
@@ -1310,6 +1590,15 @@ def _budget(
     if parsed < minimum:
         raise ValueError(f"{name} 必须是{expected}")
     return parsed
+
+
+def _memory_mode(value: Any) -> str:
+    if isinstance(value, bool):
+        raise ValueError("memory 必须是 off / read / write")
+    mode = str(value or "").strip().casefold()
+    if mode not in {"off", "read", "write"}:
+        raise ValueError("memory 必须是 off / read / write")
+    return mode
 
 
 def _clip(value: Any, limit: int) -> str:

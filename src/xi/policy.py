@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-from .capability import SIDE_EFFECT_TOOLS
+from .capability import MEMORY_WRITE_TOOLS, SIDE_EFFECT_TOOLS
 
 
 class Decision(str, Enum):
@@ -29,6 +29,7 @@ class PolicyContext:
     # interactive auto (ask) from forced-limit modes (always deny).
     mode: str = "auto"
     side_effects_authorized: bool = False
+    memory_write_authorized: bool = False
 
 
 @dataclass(slots=True)
@@ -61,7 +62,10 @@ class DefaultPolicy(Policy):
     are denied by a headless run unless ``auto_approve`` is enabled.
     """
 
-    allowed_tools = frozenset({"read_file", "search_code", "apply_patch", "run_command"})
+    allowed_tools = frozenset({
+        "read_file", "search_code", "apply_patch", "run_command",
+        "read_memory", "remember",
+    })
     safe_command_patterns = (
         r"^(?:python(?:3)?|py)(?:\.exe)?\s+-m\s+(?:pytest|unittest)(?:\s+.*)?$",
         r"^pytest(?:\.exe)?(?:\s+.*)?$",
@@ -116,6 +120,24 @@ class DefaultPolicy(Policy):
                 Decision.DENY,
                 f"answer 模式不暴露工作区工具，已拒绝: {tool_name}",
                 "tool_allowlist",
+            )
+        if tool_name in MEMORY_WRITE_TOOLS:
+            if context.mode in {"answer", "plan"}:
+                return PolicyDecision(
+                    Decision.DENY,
+                    f"{context.mode} 模式不写入工作区记忆",
+                    "memory_write_gate",
+                )
+            if not context.memory_write_authorized:
+                return PolicyDecision(
+                    Decision.DENY,
+                    "工作区记忆写入尚未授权；使用 --memory=write",
+                    "memory_write_gate",
+                )
+            return PolicyDecision(
+                Decision.ALLOW,
+                "显式工作区记忆写入模式",
+                "memory_write",
             )
         if tool_name in SIDE_EFFECT_TOOLS and not context.side_effects_authorized:
             # Capability Gating v1 (spec 6.3): side-effect tools need an
