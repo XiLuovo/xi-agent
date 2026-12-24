@@ -137,12 +137,21 @@ class RestrictedLocalExecutor:
         except (TypeError, ValueError) as exc:
             raise ValueError("执行限制必须是有效的正数") from exc
 
-    def _preview(self, text: str, *, upstream_truncated: bool = False):
+    def _preview(
+        self, text: str, *, upstream_truncated: bool = False, number_from: int | None = None
+    ):
         artifact = {}
         if self.context_artifact_sink is not None:
             from .context_artifacts import redact_data
 
             text = str(redact_data(text))
+        if number_from is not None:
+            # Number after redaction so JSON still reaches the structured redactor.
+            text = "".join(
+                f"{number}: {line}"
+                for number, line in enumerate(text.splitlines(keepends=True), number_from)
+            )
+        if self.context_artifact_sink is not None:
             artifact = {
                 "context_artifact": self.context_artifact_sink(
                     text, upstream_truncated=upstream_truncated
@@ -208,11 +217,16 @@ class RestrictedLocalExecutor:
             lines = text.splitlines(keepends=True)
             selected = lines[start - 1 : end]
             text = "".join(selected)
-        limited, truncated, artifact = self._preview(text)
-        return ToolResult(
-            output=limited,
-            metadata={**artifact, "path": self.relative_path(path), "truncated": truncated},
+        line_numbers = arguments.get("line_numbers", False)
+        if not isinstance(line_numbers, bool):
+            return ToolResult(output="line_numbers 必须是布尔值", success=False)
+        limited, truncated, artifact = self._preview(
+            text, number_from=start if line_numbers else None
         )
+        metadata = {**artifact, "path": self.relative_path(path), "truncated": truncated}
+        if line_numbers:
+            metadata.update(start_line=start, line_numbers=True)
+        return ToolResult(output=limited, metadata=metadata)
 
     def _search_code(self, arguments: Mapping[str, Any]) -> ToolResult:
         query = str(arguments.get("query", ""))

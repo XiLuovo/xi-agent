@@ -7,13 +7,17 @@ from .base import BaseTool, ToolRegistry
 
 class ReadFileTool(BaseTool):
     name = "read_file"
-    description = "读取工作区内一个文本文件，可选地限定行号范围。"
+    description = "读取工作区内一个文本文件，可选地限定行号范围或显示原文件行号。"
     parameters = {
         "type": "object",
         "properties": {
             "path": {"type": "string", "description": "相对于工作区的文件路径"},
             "start_line": {"type": "integer", "minimum": 1},
             "end_line": {"type": "integer", "minimum": 1},
+            "line_numbers": {
+                "type": "boolean", "default": False,
+                "description": "为每行添加原文件行号；引用源码时使用 true",
+            },
         },
         "required": ["path"],
         "additionalProperties": False,
