@@ -128,6 +128,7 @@ _HELP_TEXT = """Xi 常用命令
 
 开始
   xi                          交互模式
+  xi --tui                    全屏 TUI（可点击折叠思考过程，需要 textual）
   xi "任务"                    直接跑一个任务
   xi -p "任务"                 一次性执行后退出
   xi resume <trace.jsonl>      继续会话
@@ -366,6 +367,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--api-key", help="API key；也可使用 XI_API_KEY/OPENAI_API_KEY")
     add_profile_arguments(parser)
     add_stream_arguments(parser)
+    parser.add_argument(
+        "--tui",
+        action="store_true",
+        help="使用 Textual 全屏界面（可点击折叠思考过程；需要可选依赖 textual）",
+    )
     parser.add_argument(
         "--context-strategy",
         choices=("search", "repo-map", "repo-graph"),
@@ -760,6 +766,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"{session_action} 必须使用来源 trace 中记录的工作区；当前为 "
             f"{source_workspace}"
         )
+    if args.tui:
+        if args.json:
+            parser.error("--tui 不能与 --json 一起使用")
+        if prompt is not None:
+            parser.error(
+                "--tui 仅用于交互模式；一次性任务请直接用 xi -p \"任务\""
+            )
+        if session_action in {"resume", "fork"}:
+            parser.error("--tui 当前不支持 resume/fork")
     if not source_workspace.exists() or not source_workspace.is_dir():
         parser.error(f"工作区不是目录: {source_workspace}")
     experience: Experience | None = None
@@ -802,8 +817,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         if requested_trace != projection.source:
             parser.error("resume 会继续写入原 trace，不能通过 --trace 改写到其他文件")
 
+    tui_bridge = None
+    tui_app_cls = None
+    if args.tui:
+        try:
+            from .tui import TuiBridge, XiTuiApp
+        except ImportError:
+            _error_console.print(
+                Text(
+                    '--tui 需要可选依赖 textual；安装：pip install "xi-agent[tui]"',
+                    style="red",
+                )
+            )
+            return 2
+        tui_bridge = TuiBridge()
+        tui_app_cls = XiTuiApp
     stream_renderer = ModelStreamRenderer(interactive=prompt is None)
-    display_on_append = _print_event if args.json else stream_renderer
+    display_on_append = (
+        tui_bridge.on_event
+        if tui_bridge is not None
+        else (_print_event if args.json else stream_renderer)
+    )
     if goal_run is None:
         on_append = display_on_append
     else:
@@ -900,7 +934,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             ),
             interactive=prompt is None,
             auto_approve=args.auto_approve,
-            approval_callback=_approval_prompt,
+            approval_callback=(
+                tui_bridge.approve if tui_bridge is not None else _approval_prompt
+            ),
             context_budget_chars=context_budget_chars,
             recall=args.recall,
             memory=args.memory,
@@ -921,7 +957,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             runtime.restore_session(projection)
         elif session_action == "fork" and projection is not None:
             runtime.fork_session(projection)
-        if prompt is not None:
+        if tui_bridge is not None:
+            assert tui_app_cls is not None
+            app = tui_app_cls(runtime, trace_path, tui_bridge)
+            tui_bridge.attach(app)
+            exit_code = app.run() or 0
+        elif prompt is not None:
             result = runtime.run(
                 prompt,
                 interactive=False,
