@@ -9,6 +9,7 @@ independent from the selected execution backend.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -210,7 +211,13 @@ class RestrictedLocalExecutor:
                 output=f"文件过大（上限 {self.limits.max_file_bytes} 字节）: {self.relative_path(path)}",
                 success=False,
             )
-        text = path.read_text(encoding="utf-8", errors="replace")
+        with path.open("rb") as stream:
+            source = stream.read(self.limits.max_file_bytes + 1)
+        if len(source) > self.limits.max_file_bytes:
+            return ToolResult(output="文件在读取期间超过大小上限", success=False)
+        # Bind the version to the exact read, including for range reads. Keep
+        # the universal-newline behavior of the previous read_text call.
+        text = source.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
         start = _positive_int(arguments.get("start_line"), default=1)
         end = _positive_int(arguments.get("end_line"), default=None)
         if start != 1 or end is not None:
@@ -223,10 +230,15 @@ class RestrictedLocalExecutor:
         limited, truncated, artifact = self._preview(
             text, number_from=start if line_numbers else None
         )
-        metadata = {**artifact, "path": self.relative_path(path), "truncated": truncated}
-        if line_numbers:
-            metadata.update(start_line=start, line_numbers=True)
-        return ToolResult(output=limited, metadata=metadata)
+        return ToolResult(
+            output=limited,
+            metadata={
+                **artifact,
+                "path": self.relative_path(path), "truncated": truncated,
+                "start_line": start, "line_numbers": line_numbers,
+                "source_version": hashlib.sha256(source).hexdigest(),
+            },
+        )
 
     def _search_code(self, arguments: Mapping[str, Any]) -> ToolResult:
         query = str(arguments.get("query", ""))
