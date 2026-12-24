@@ -87,6 +87,7 @@ from .goals import GoalError, GoalStore
 from .executor import DockerExecutor, DryRunExecutor, RestrictedLocalExecutor
 from .executor import ToolResultVerificationExecutor
 from .models import OpenAICompatibleModel, ScriptedModel
+from .memory import MemoryError, MemoryStore
 from .mcp import MCPDispatchExecutor, MCPError, MCPServerManager
 from .policy import DefaultPolicy
 from .replay import ReplayError, load_trace
@@ -98,6 +99,28 @@ from .worktree import GoalWorktreeManager, WorktreeError, WorktreeManager
 
 _console = Console()
 _error_console = Console(stderr=True)
+
+
+_MEMORY_HELP_TEXT = """工作区记忆
+
+  xi memory                    显示本帮助
+  xi memory list               看会被注入的条目
+  xi memory pending            看模型写入的待审候选
+  xi memory approve <id>       批准候选，进入索引
+  xi memory reject <id>        拒绝候选
+  xi memory add                交互式添加一条（人写，直接生效）
+  xi memory show <id>          看一条正文
+  xi memory path               打印记忆目录
+  xi memory reindex            重建 MEMORY.md
+  xi memory rebuild            从 events.jsonl 重建 topics
+  xi memory consolidate        检查过期/重复（默认只报告）
+
+rebuild 对 M2b 之前的旧目录要用 --memory-from-topics 导入事件；
+consolidate 真正执行拒绝/标记 stale 要加 --memory-apply。
+
+记忆默认放在工作区外的本地状态目录；同一 git 仓库的 worktree 共用。
+仓库内的 .xi/memory 按 source=repo 处理，不会注入，也读不到。
+"""
 
 
 def _configure_windows_utf8_streams() -> None:
@@ -168,6 +191,28 @@ def build_parser() -> argparse.ArgumentParser:
         "--context-budget-chars",
         type=int,
         help="显式启用上下文压缩的字符预算；默认关闭（不是 token 计数）",
+    )
+    parser.add_argument(
+        "--memory-from-topics",
+        action="store_true",
+        help="xi memory rebuild 时，从现有 topics 初始化缺失的 events.jsonl 事件",
+    )
+    parser.add_argument(
+        "--memory-apply",
+        action="store_true",
+        help="xi memory consolidate 时实际执行拒绝/标记 stale；默认只报告",
+    )
+    parser.add_argument(
+        "--memory-older-than-days",
+        type=int,
+        default=14,
+        help="consolidate 把超过 N 天的候选视为 stale（默认 14）",
+    )
+    parser.add_argument(
+        "--memory-stale-days",
+        type=int,
+        default=90,
+        help="consolidate 把超过 N 天未核实的 active 标记为 stale（默认 90）",
     )
     parser.add_argument(
         "--experience",
@@ -396,6 +441,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.worktree_root = None
     if args.context_budget_chars is not None and args.context_budget_chars <= 0:
         parser.error("--context-budget-chars 必须是正整数")
+    if args.memory_older_than_days <= 0 or args.memory_stale_days <= 0:
+        parser.error("--memory-older-than-days / --memory-stale-days 必须是正整数")
     if args.max_files <= 0:
         parser.error("--max-files 必须是正整数")
     if args.completion_rejection_budget <= 0 or args.repeated_failure_budget <= 0:
@@ -436,6 +483,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--worktree 当前只支持新的普通任务，不支持 resume/fork/replay")
     if args.command == "replay":
         return _run_replay_command(parser, args)
+    if args.command == "memory":
+        return _run_memory_command(parser, args)
     load_dotenv(dotenv_path=Path.cwd() / ".env", override=False)
     projection: SessionProjection | None = None
     session_action: str | None = None
@@ -1023,6 +1072,156 @@ def _prepare_goal_command(parser: argparse.ArgumentParser, args: argparse.Namesp
         args.command_args = [str(latest.trace_path)]
         args.prompt = requested_prompt or f"继续推进目标：{goal.description}"
     return store, goal_id, action
+
+
+def _run_memory_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    load_dotenv(dotenv_path=Path.cwd() / ".env", override=False)
+    action = args.command_args[0] if args.command_args else "help"
+    if action == "help":
+        print(_MEMORY_HELP_TEXT)
+        return 0
+    if action not in {
+        "path", "list", "pending", "show", "add", "approve", "reject",
+        "reindex", "rebuild", "consolidate",
+    }:
+        parser.error(
+            "memory 只支持 path / list / pending / show / add / approve / reject / "
+            "reindex / rebuild / consolidate；直接运行 xi memory 查看帮助"
+        )
+    workspace = Path(args.workspace or Path.cwd()).expanduser().resolve()
+    if not workspace.is_dir():
+        parser.error(f"工作区不是目录: {workspace}")
+    try:
+        store = MemoryStore(workspace)
+    except MemoryError as exc:
+        _error_console.print(Text(f"工作区记忆不可用：{exc}", style="red"))
+        return 1
+    if store.in_workspace:
+        print(
+            "注意：记忆目录在工作区内，条目会按 source=repo 处理，"
+            "不会注入模型；建议把 XI_MEMORY_DIR 指到工作区外。"
+        )
+    if action == "path":
+        print(store.directory)
+        print("topics/ 下编辑条目；改完运行：xi memory reindex")
+        return 0
+    if action == "list":
+        lines = store.format_lines()
+        if lines:
+            print("\n".join(lines))
+        else:
+            print("没有会被注入的工作区记忆。用 xi memory add 添加，或 xi memory path 查看目录。")
+        return 0
+    if action == "pending":
+        lines = store.pending_lines()
+        if lines:
+            print("\n".join(lines))
+        else:
+            print("没有待审的模型记忆候选。")
+        return 0
+    if action == "rebuild":
+        try:
+            report = store.rebuild(from_topics=args.memory_from_topics)
+        except MemoryError as exc:
+            _error_console.print(Text(f"重建失败：{exc}", style="red"))
+            return 1
+        print(
+            f"重建完成：{report['items']} 条，{report['events']} 个事件，"
+            f"删除孤儿 topic {report['removed']} 个，导入 {report['seeded']} 条。"
+        )
+        if report["unknown_events"]:
+            print(f"忽略未知事件 {report['unknown_events']} 个。")
+        return 0
+    if action == "consolidate":
+        try:
+            report = store.consolidate(
+                apply=args.memory_apply,
+                older_than_days=args.memory_older_than_days,
+                stale_days=args.memory_stale_days,
+            )
+        except MemoryError as exc:
+            _error_console.print(Text(f"巩固失败：{exc}", style="red"))
+            return 1
+        mode = "已执行" if report["applied"] else "仅报告（加 --memory-apply 执行）"
+        print(f"巩固检查：{mode}")
+        print(
+            f"过期候选：{', '.join(report['stale_candidates']) or '无'}\n"
+            f"过期 active：{', '.join(report['stale_active']) or '无'}"
+        )
+        for group in report["duplicate_slots"]:
+            print(f"重复 slot {group['slot']}: {', '.join(group['ids'])}")
+        for group in report["duplicate_content"]:
+            print(f"重复内容 {group['sha256'][:12]}: {', '.join(group['ids'])}")
+        if report["rejected"]:
+            print(f"已拒绝候选：{', '.join(report['rejected'])}")
+        if report["marked_stale"]:
+            print(f"已标记 stale：{', '.join(report['marked_stale'])}")
+        return 0
+    if action in {"approve", "reject"}:
+        if len(args.command_args) != 2:
+            parser.error(f"用法：xi memory {action} <id>")
+        item_id = args.command_args[1]
+        try:
+            if action == "approve":
+                item = store.approve(item_id)
+                print(f"已批准 {item.id}：source=user / evidence=verified / status=active。")
+            else:
+                item = store.reject(item_id)
+                print(f"已拒绝 {item.id}：status=revoked。")
+        except MemoryError as exc:
+            _error_console.print(Text(f"{action} 失败：{exc}", style="red"))
+            return 1
+        return 0
+    if action == "show":
+        if len(args.command_args) != 2:
+            parser.error("用法：xi memory show <id>")
+        item = store.get(args.command_args[1])
+        if item is None:
+            _error_console.print(Text(f"找不到记忆条目: {args.command_args[1]}", style="red"))
+            return 1
+        print(store.render_entry(item))
+        return 0
+    if action == "add":
+        try:
+            item = _memory_add_wizard(store)
+        except (EOFError, KeyboardInterrupt):
+            print("已取消。")
+            return 1
+        except MemoryError as exc:
+            _error_console.print(Text(f"添加失败：{exc}", style="red"))
+            return 1
+        count = store.reindex()
+        print(f"已添加 {item.id}；MEMORY.md 已重建（{count} 条 active 索引条目）。")
+        return 0
+    count = store.reindex()
+    print(f"已重建 {store.directory / 'MEMORY.md'}（{count} 条 active 索引条目）")
+    return 0
+
+
+def _memory_add_wizard(store: MemoryStore) -> Any:
+    print("添加一条工作区记忆（直接回车使用默认值）。")
+    item_id = Prompt.ask("id（小写字母/数字/连字符）", console=_console).strip()
+    kind = Prompt.ask(
+        "kind（command / constraint / decision / pitfall / fact）",
+        default="command",
+        console=_console,
+    ).strip()
+    evidence = Prompt.ask(
+        "evidence（verified / asserted）",
+        default="asserted",
+        console=_console,
+    ).strip()
+    text = Prompt.ask("正文（一行；之后可编辑 topics 文件）", console=_console).strip()
+    paths = Prompt.ask("paths（逗号分隔，可空）", default="", console=_console).strip()
+    applies_when = Prompt.ask("适用条件（可空）", default="", console=_console).strip()
+    return store.create_topic(
+        item_id=item_id,
+        kind=kind,
+        text=text,
+        evidence=evidence,
+        paths=[value.strip() for value in paths.split(",") if value.strip()],
+        applies_when=applies_when,
+    )
 
 
 def _run_replay_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
