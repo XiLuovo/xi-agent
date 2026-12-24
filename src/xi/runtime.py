@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import json
 from pathlib import Path
@@ -11,6 +12,7 @@ import time
 from typing import Any, Callable, Iterable, Mapping, Sequence
 from uuid import uuid4
 
+from .budget import BudgetExceeded, ModelCallBudget
 from .completion import (
     CompletionContract,
     CompletionDecision,
@@ -84,6 +86,8 @@ class RunResult:
     no_progress_steps: int = 0
     repeated_tool_failure_count: int = 0
     patch_review: PatchReviewEvidence | None = None
+    usage: dict[str, Any] = field(default_factory=dict)
+    model_calls: int = 0
 
 
 class AgentRuntime:
@@ -128,6 +132,7 @@ class AgentRuntime:
         repeated_tool_failure_budget: int | None = None,
         empty_reply_retry_budget: int = 2,
         mode: str = "auto",
+        max_model_calls: int | None = None,
     ) -> None:
         self.model = model
         self.workspace = Path(workspace).expanduser().resolve()
@@ -139,6 +144,7 @@ class AgentRuntime:
         # Run mode is always re-derived at ``run()`` start, so Resume/Fork never
         # silently inherit a previous escalation (v1 resets per Run by design).
         self.mode = normalize_mode(mode)
+        self.max_model_calls = _budget(max_model_calls, "max_model_calls", minimum=1, allow_none=True)
         self.executor = executor if executor is not None else RestrictedLocalExecutor(self.workspace)
         self.policy = policy if policy is not None else DefaultPolicy()
         self.session_store = (
@@ -938,6 +944,8 @@ class AgentRuntime:
         )
         session_parent_id = self._session_parent_id if is_session_run else None
         run_events: list[Event] = []
+        total_usage: dict[str, Any] = {}
+        own_model_calls = 0
         optional_readonly = set()
         if self.memory_enabled:
             optional_readonly.add("read_memory")
@@ -979,6 +987,15 @@ class AgentRuntime:
 
         started_at = time.monotonic()
         paused_seconds = 0.0
+        budget = (
+            ModelCallBudget(self.max_model_calls or self.max_steps, self.max_duration_seconds)
+            if self.max_model_calls is not None else None
+        )
+
+        def check_execution_active() -> None:
+            if budget is not None:
+                budget.check_active()
+
 
         def emit(
             event_type: str,
@@ -987,6 +1004,13 @@ class AgentRuntime:
             parent_id: str | None = None,
             usage: Mapping[str, Any] | None = None,
         ) -> Event:
+            payload = dict(payload or {})
+            if event_type in {"run_finished", "run_failed"}:
+                payload["own_model_calls"] = own_model_calls
+                payload["model_calls"] = budget.calls if budget is not None else own_model_calls
+                if budget is not None:
+                    payload["model_call_budget"] = budget.snapshot()
+                usage = dict(total_usage)
             event = Event(
                 type=event_type,
                 run_id=run_id,
@@ -998,6 +1022,49 @@ class AgentRuntime:
             self.session_store.append(event)
             run_events.append(event)
             return event
+
+        last_model_event_id: str | None = None
+
+        def request_model(messages, definitions, *, step, parent_id) -> tuple[ModelResponse, Event]:
+            nonlocal own_model_calls, last_model_event_id
+            last_model_event_id = parent_id
+            check_execution_active()
+            if self.max_model_calls is not None and own_model_calls >= self.max_model_calls:
+                raise BudgetExceeded("model_call_budget_exhausted", "达到当前 Agent 的模型调用上限")
+            if budget is not None:
+                budget.acquire()
+            elif time.monotonic() - started_at - paused_seconds >= self.max_duration_seconds:
+                raise BudgetExceeded("time_budget_exhausted", "达到运行时间上限")
+            own_model_calls += 1
+            request_event = emit(
+                "model_requested",
+                {
+                    "step": step,
+                    "message_count": len(messages),
+                    "message_event_ids": _message_event_ids(message_ledger, len(messages)),
+                    "tool_count": len(definitions),
+                    "messages": _trace_messages(messages, self.max_observation_chars),
+                    "tools": [definition.get("function", {}).get("name", "") for definition in definitions],
+                    **getattr(self.model, "trace_metadata", {}),
+                },
+                parent_id=parent_id,
+            )
+            last_model_event_id = request_event.event_id
+            try:
+                response = ModelResponse.from_value(self.model.complete(messages, definitions))
+                return response, request_event
+            except BaseException as exc:
+                failed_usage = getattr(exc, "usage", {}) or {}
+                _merge_usage(total_usage, failed_usage)
+                failed_request = emit(
+                    "model_request_failed",
+                    {"step": step, "error": str(exc), **getattr(self.model, "trace_metadata", {}),
+                     **({"timing": exc.timing} if getattr(exc, "timing", None) else {})},
+                    parent_id=request_event.event_id,
+                    usage=failed_usage,
+                )
+                last_model_event_id = failed_request.event_id
+                raise
 
         def resolve_approval(
             call: ToolCall,
@@ -1017,7 +1084,8 @@ class AgentRuntime:
             if not approved and is_interactive and approve is not None:
                 approval_wait_started = time.monotonic()
                 try:
-                    approved = bool(approve(call.name, call.arguments, decision))
+                    with budget.paused() if budget is not None else nullcontext():
+                        approved = bool(approve(call.name, call.arguments, decision))
                 except Exception as exc:
                     approval_error = str(exc)
                     approved = False
@@ -1132,6 +1200,8 @@ class AgentRuntime:
             started_payload["map_selection"] = map_selection
         # Capability Gating v1 trace contract (spec section 8).
         started_payload.update(run_capability.snapshot())
+        if budget is not None:
+            started_payload["model_call_budget"] = budget.snapshot()
         if self.no_progress_step_budget is not None:
             started_payload["no_progress_step_budget"] = self.no_progress_step_budget
         if self.repeated_tool_failure_budget is not None:
@@ -1197,6 +1267,7 @@ class AgentRuntime:
                 messages=messages,
             )
 
+        step = 0
         try:
             def append_message(
                 message: dict[str, Any],
@@ -1223,7 +1294,6 @@ class AgentRuntime:
             )
             tool_definitions = visible_definitions()
             final_text = ""
-            total_usage: dict[str, Any] = {}
             execution_evidence: list[ToolExecutionEvidence] = []
             verification_evidence: list[VerificationEvidence] = []
             completion_rejections = 0
@@ -1238,8 +1308,9 @@ class AgentRuntime:
             turn_parent_id = lifecycle_event.event_id if lifecycle_event else started.event_id
 
             for step in range(1, self.max_steps + 1):
+                check_execution_active()
                 elapsed = time.monotonic() - started_at - paused_seconds
-                if elapsed > self.max_duration_seconds:
+                if budget is None and elapsed > self.max_duration_seconds:
                     return self._failed(
                         emit,
                         run_events,
@@ -1315,24 +1386,10 @@ class AgentRuntime:
                             # context; remember the snapshot so an unchanged
                             # context is not reconsidered on the next iteration.
                             self._last_compaction_fingerprint = current_fingerprint
-                request_event = emit(
-                    "model_requested",
-                    {
-                        "step": step,
-                        "message_count": len(messages),
-                        "message_event_ids": _message_event_ids(message_ledger, len(messages)),
-                        "tool_count": len(tool_definitions),
-                        "messages": _trace_messages(messages, self.max_observation_chars),
-                        "tools": [
-                            definition.get("function", {}).get("name", "")
-                            for definition in tool_definitions
-                        ],
-                    },
-                    parent_id=turn_parent_id,
-                )
                 try:
-                    response = self.model.complete(messages, tool_definitions)
-                    response = ModelResponse.from_value(response)
+                    response, request_event = request_model(
+                        messages, tool_definitions, step=step, parent_id=turn_parent_id,
+                    )
                 except Exception as exc:  # model adapters expose errors as run failures
                     return self._failed(
                         emit,
@@ -1341,9 +1398,10 @@ class AgentRuntime:
                         task,
                         step,
                         f"模型调用失败: {exc}",
-                        parent_id=request_event.event_id,
+                        parent_id=last_model_event_id,
                         continue_session=is_session_run,
                         messages=messages,
+                        termination_reason=exc.reason if isinstance(exc, BudgetExceeded) else "run_failed",
                     )
                 _merge_usage(total_usage, response.usage)
                 response_event = emit(
@@ -1366,6 +1424,7 @@ class AgentRuntime:
                     step_value=step,
                     type_="model_responded",
                 )
+                check_execution_active()
                 if not response.tool_calls and not (response.text or "").strip():
                     # Some models occasionally end a step with an empty reply
                     # and no tool call (finish_reason=stop, content="").  Treat
@@ -1399,11 +1458,9 @@ class AgentRuntime:
                                 type_="empty_reply_retried",
                             )
                             try:
-                                retried = self.model.complete(
-                                    messages,
-                                    visible_definitions(),
+                                retried, retry_request = request_model(
+                                    messages, visible_definitions(), step=step, parent_id=retry_event.event_id,
                                 )
-                                retried = ModelResponse.from_value(retried)
                             except Exception as exc:
                                 return self._failed(
                                     emit,
@@ -1412,10 +1469,12 @@ class AgentRuntime:
                                     task,
                                     step,
                                     f"模型调用失败: {exc}",
-                                    parent_id=retry_event.event_id,
+                                    parent_id=last_model_event_id,
                                     continue_session=is_session_run,
                                     messages=messages,
+                                    termination_reason=exc.reason if isinstance(exc, BudgetExceeded) else "run_failed",
                                 )
+                            _merge_usage(total_usage, retried.usage)
                             retried_event = emit(
                                 "model_responded",
                                 {
@@ -1433,7 +1492,7 @@ class AgentRuntime:
                                     ],
                                     "finish_reason": retried.finish_reason,
                                 },
-                                parent_id=retry_event.event_id,
+                                parent_id=retry_request.event_id,
                                 usage=retried.usage,
                             )
                             append_message(
@@ -1455,6 +1514,7 @@ class AgentRuntime:
                             text="模型未返回文本。",
                             finish_reason=response.finish_reason,
                         )
+                check_execution_active()
                 if not response.tool_calls:
                     final_text = response.text or "模型未返回文本。"
                     patch_review = _run_patch_review(self.patch_reviewer)
@@ -1594,9 +1654,12 @@ class AgentRuntime:
                         no_progress_steps=no_progress_steps,
                         repeated_tool_failure_count=repeated_tool_failure_count,
                         patch_review=patch_review,
+                        usage=dict(total_usage),
+                        model_calls=finished_event.payload["model_calls"],
                     )
 
                 for call in response.tool_calls:
+                    check_execution_active()
                     proposal = emit(
                         "tool_proposed",
                         {"step": step, "call_id": call.id, "tool": call.name, "arguments": call.arguments},
@@ -1961,16 +2024,29 @@ class AgentRuntime:
                 repeated_tool_failure_count=repeated_tool_failure_count,
                 patch_review=patch_review,
             )
+        except KeyboardInterrupt:
+            if budget is None:
+                # Existing callers use an incomplete, flushed trace as a
+                # recovery checkpoint and handle the interrupt themselves.
+                raise
+            budget.cancelled = True
+            return self._failed(
+                emit, run_events, run_id, task, step, "用户中断运行",
+                parent_id=run_events[-1].event_id if run_events else None,
+                continue_session=is_session_run, messages=messages,
+                termination_reason="interrupted",
+            )
         except Exception as exc:
             return self._failed(
                 emit,
                 run_events,
                 run_id,
                 task,
-                0,
+                step,
                 f"运行时异常: {exc}",
                 continue_session=is_session_run,
                 messages=messages,
+                termination_reason=exc.reason if isinstance(exc, BudgetExceeded) else "run_failed",
             )
 
     def _failed(
@@ -2037,6 +2113,8 @@ class AgentRuntime:
             no_progress_steps=no_progress_steps,
             repeated_tool_failure_count=repeated_tool_failure_count,
             patch_review=patch_review,
+            usage=dict(failed_event.usage or {}),
+            model_calls=int(failed_event.payload["model_calls"]),
         )
 
 

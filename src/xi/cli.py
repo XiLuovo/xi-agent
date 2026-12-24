@@ -250,6 +250,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--jsonl", action="store_true", help="--json 的兼容别名")
     parser.add_argument("--script", help="ScriptedModel 的 JSON/JSONL 响应文件")
+    parser.add_argument(
+        "--max-model-calls", type=int,
+        help="本轮模型调用上限，含空回复重试",
+    )
     parser.add_argument("--model", help="OpenAI-compatible 模型名")
     parser.add_argument("--base-url", help="OpenAI-compatible API base URL")
     parser.add_argument("--api-key", help="API key；也可使用 XI_API_KEY/OPENAI_API_KEY")
@@ -540,6 +544,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--recall-limit 必须在 1–5 之间")
     if args.recall_offset < 0:
         parser.error("--recall-offset 必须是 >=0 的整数")
+    if args.max_model_calls is not None and args.max_model_calls <= 0:
+        parser.error("--max-model-calls 必须是正整数")
     if args.max_files <= 0:
         parser.error("--max-files 必须是正整数")
     if args.completion_rejection_budget <= 0 or args.repeated_failure_budget <= 0:
@@ -773,6 +779,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             no_progress_step_budget=args.no_progress_step_budget,
             repeated_tool_failure_budget=args.repeated_tool_failure_budget,
             empty_reply_retry_budget=args.empty_reply_retry_budget,
+            max_model_calls=args.max_model_calls,
             mode=args.mode,
         )
         if session_action == "resume" and projection is not None:
@@ -788,7 +795,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not args.json:
                 _console.print(Text(result.text))
                 _error_console.print(Text(f"trace: {trace_path}", style="dim"))
-            exit_code = 0 if result.success else 1
+            exit_code = 130 if result.termination_reason == "interrupted" else (0 if result.success else 1)
         else:
             exit_code = _interactive_loop(runtime, trace_path)
     except KeyboardInterrupt:
