@@ -75,6 +75,7 @@ from .completion import (
     WorkspacePatchReviewer,
 )
 from .context import (
+    DEFAULT_MAX_FILES,
     ContextBuilder,
     RepoGraphContextBuilder,
     RepoMapContextBuilder,
@@ -166,6 +167,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--context-budget-chars",
         type=int,
         help="显式启用上下文压缩的字符预算；默认关闭（不是 token 计数）",
+    )
+    parser.add_argument(
+        "--max-files",
+        type=int,
+        default=DEFAULT_MAX_FILES,
+        help="repo-map 和 repo-graph 的本地扫描文件数上限（默认 %(default)s），不改变地图字符预算",
     )
     parser.add_argument(
         "--mode",
@@ -381,6 +388,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.worktree_root = None
     if args.context_budget_chars is not None and args.context_budget_chars <= 0:
         parser.error("--context-budget-chars 必须是正整数")
+    if args.max_files <= 0:
+        parser.error("--max-files 必须是正整数")
     if args.completion_rejection_budget <= 0 or args.repeated_failure_budget <= 0:
         parser.error("完成拒绝和重复失败预算必须是正整数")
     for option, value in (
@@ -569,7 +578,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             additional_tools=additional_tools,
             additional_readonly_tools=additional_readonly_tools,
             session_store=store,
-            context_builder=_build_context_builder(context_strategy),
+            context_builder=_build_context_builder(context_strategy, max_files=args.max_files),
             completion_contract=completion_contract,
             max_steps=args.max_steps,
             max_duration_seconds=(
@@ -1138,7 +1147,9 @@ def _build_model(args: argparse.Namespace):
     )
 
 
-def _build_context_builder(strategy: str) -> ContextBuilder:
+def _build_context_builder(
+    strategy: str, *, max_files: int = DEFAULT_MAX_FILES
+) -> ContextBuilder:
     """Map the strategy name to a builder.
 
     All three strategies share the same Runtime, tools and Policy; only the
@@ -1147,9 +1158,9 @@ def _build_context_builder(strategy: str) -> ContextBuilder:
     """
 
     if strategy == "repo-graph":
-        return RepoGraphContextBuilder()
+        return RepoGraphContextBuilder(max_files=max_files)
     if strategy == "repo-map":
-        return RepoMapContextBuilder()
+        return RepoMapContextBuilder(max_files=max_files)
     return SearchContextBuilder()
 
 

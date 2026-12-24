@@ -12,6 +12,10 @@ if TYPE_CHECKING:  # pragma: no cover - import cycle guard
     from .repomap import MapSelection
 
 
+# Limit local file discovery separately from the rendered map budget.
+DEFAULT_MAX_FILES = 4_000
+
+
 class ContextBuilder(Protocol):
     def build(self, task: str, workspace: Path) -> str:
         ...
@@ -68,7 +72,7 @@ class RepoMapContextBuilder:
         *,
         max_instruction_chars: int = 12_000,
         max_map_chars: int = 16_000,
-        max_files: int = 240,
+        max_files: int = DEFAULT_MAX_FILES,
         max_depth: int = 8,
         max_symbols_per_file: int = 20,
         max_source_bytes: int = 256_000,
@@ -132,7 +136,7 @@ class RepoGraphContextBuilder:
         *,
         max_instruction_chars: int = 12_000,
         max_map_chars: int = 16_000,
-        max_files: int = 240,
+        max_files: int = DEFAULT_MAX_FILES,
         max_depth: int = 8,
         max_symbols_per_file: int = 20,
         max_source_bytes: int = 256_000,
@@ -659,6 +663,7 @@ def _load_instructions(workspace: Path, limit: int) -> str:
 
 
 __all__ = [
+    "DEFAULT_MAX_FILES",
     "ContextBuilder",
     "SearchContextBuilder",
     "RepoMapContextBuilder",
