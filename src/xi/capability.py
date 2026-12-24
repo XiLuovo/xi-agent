@@ -5,8 +5,9 @@ prompt keywords and the ordinary allow/ask/deny Policy:
 
 - ``answer``: no workspace tool definitions are sent; side effects are
   forbidden and hand-crafted tool calls are refused.
-- ``plan``: only built-in read-only tools and explicitly trusted read-only MCP
-  tools are exposed; side-effect tools are refused even when hand-crafted.
+- ``plan``: only registered read-only tools are exposed; side-effect tools
+  are refused even when the model crafts them by hand. Optional child task
+  delegation and management enforce read-only roles in the runtime.
 - ``auto`` (default): read-only first. In interactive mode the full tool set
   is visible so the model can express a side-effect need, but the first
   ``apply_patch`` / ``run_command`` call stops at the runtime Capability Gate

@@ -358,9 +358,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--jsonl", action="store_true", help="--json 的兼容别名")
     parser.add_argument("--script", help="ScriptedModel 的 JSON/JSONL 响应文件")
+    parser.add_argument("--subagents", action="store_true", help="启用只读 Explorer/Reviewer、子任务管理和 repo_nav 工具")
+    parser.add_argument("--subagent-script", help="子角色的离线响应脚本；与 --subagents --script 一起使用")
     parser.add_argument(
         "--max-model-calls", type=int,
-        help="本轮模型调用上限，含空回复重试",
+        help="本轮父子任务共享的模型调用上限，含空回复重试；启用子任务时默认等于 --max-steps",
     )
     parser.add_argument("--model", help="OpenAI-compatible 模型名")
     parser.add_argument("--base-url", help="OpenAI-compatible API base URL")
@@ -659,6 +661,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--recall-limit 必须在 1–5 之间")
     if args.recall_offset < 0:
         parser.error("--recall-offset 必须是 >=0 的整数")
+    if args.subagent_script and not (args.subagents and args.script):
+        parser.error("--subagent-script 需要同时使用 --subagents 和 --script")
+    if args.subagents and args.script and not args.subagent_script:
+        parser.error("离线委派需要 --subagent-script，不能复用父模型的响应脚本")
     if args.max_model_calls is not None and args.max_model_calls <= 0:
         parser.error("--max-model-calls 必须是正整数")
     if args.max_files <= 0:
@@ -950,7 +956,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             no_progress_step_budget=args.no_progress_step_budget,
             repeated_tool_failure_budget=args.repeated_tool_failure_budget,
             empty_reply_retry_budget=args.empty_reply_retry_budget,
+            subagent_model_factory=_build_subagent_model_factory(args),
             max_model_calls=args.max_model_calls,
+            navigation_max_files=args.max_files,
             mode=args.mode,
         )
         if session_action == "resume" and projection is not None:
@@ -1791,6 +1799,17 @@ def _resolve_model_selection(args: argparse.Namespace):
     )
 
 
+def _build_subagent_model_factory(args: argparse.Namespace):
+    if not args.subagents:
+        return None
+    if args.subagent_script:
+        path = Path(args.subagent_script).expanduser().resolve()
+        responses = _load_script(path)
+        return lambda: ScriptedModel(responses)
+    # Each child receives a new adapter, with the same configured model.
+    return lambda: _build_model(args)
+
+
 def _build_context_builder(
     strategy: str, *, max_files: int = DEFAULT_MAX_FILES
 ) -> ContextBuilder:
@@ -2030,6 +2049,12 @@ class ModelStreamRenderer:
             self.final_received = False
             if self.parts or self.tool_notice:
                 _error_console.print(Text("响应未完整完成，未执行该响应中的工具调用。", style="yellow"))
+        elif event.type == "subtask_model_progress":
+            elapsed = payload.get("elapsed_seconds", 0)
+            chunks = payload.get("chunks", 0)
+            _error_console.print(Text(f"{payload.get('agent_type')} {str(payload.get('task_id', ''))[:8]}："
+                                     f"收到 {chunks} 个片段，{elapsed:.1f}s", style="dim"))
+            return
         if self.interactive:
             _render_interactive_event(event)
         else:
@@ -2046,6 +2071,14 @@ def _render_interactive_event(event) -> None:
     payload = event.payload
     if event.type == "model_requested":
         _console.print(Text(f"思考中（第 {payload.get('step')} 步）…", style="dim"))
+    elif event.type in {"subtask_submitted", "subtask_started", "subtask_finished", "subtask_review_invalidated",
+                        "subtask_cancel_requested", "subtask_evidence_invalidated"}:
+        state = str(payload.get("status", ""))
+        label = str(payload.get("task_id", ""))[:8]
+        role = str(payload.get("agent_type", "subagent"))
+        if event.type in {"subtask_review_invalidated", "subtask_evidence_invalidated"}:
+            state = "源码证据已过期"
+        _console.print(Text(f"{role} {label}：{state}", style="cyan"))
     elif event.type == "tool_started":
         line = Text("→ ", style="cyan")
         line.append(str(payload.get("tool")))

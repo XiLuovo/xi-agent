@@ -7,6 +7,9 @@ from .builtin import (
     ReadMemoryTool,
     RememberTool,
     RecallTool,
+    RepoNavTool,
+    DelegateTaskTool,
+    ManageSubtaskTool,
     default_tools,
 )
 
@@ -23,5 +26,8 @@ __all__ = [
     "ReadMemoryTool",
     "RememberTool",
     "RecallTool",
+    "RepoNavTool",
+    "DelegateTaskTool",
+    "ManageSubtaskTool",
     "default_tools",
 ]

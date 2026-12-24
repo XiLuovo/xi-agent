@@ -421,6 +421,14 @@ def _summarize(
 def _event_line(event: Event, limit: int) -> str:
     payload = event.payload if isinstance(event.payload, Mapping) else {}
     event_type = event.type
+    if event_type in {"subtask_submitted", "subtask_started", "subtask_finished", "subtask_review_invalidated",
+                      "subtask_cancel_requested", "subtask_evidence_invalidated"}:
+        return (
+            f"[{event_type}] agent={_clip(_as_text(payload.get('agent_type')), 24)} "
+            f"task_id={_clip(_as_text(payload.get('task_id')), 16)} "
+            f"status={_clip(_as_text(payload.get('status')), 24)} "
+            f"trace={_clip(_as_text(payload.get('child_trace')), limit)}"
+        )
     if event_type == "run_started":
         parent = _clip(event.parent_id or "-", 16)
         line = (

@@ -38,7 +38,7 @@ from .compaction import (
     ContextCompactor,
     DeterministicCompactor,
 )
-from .context import ContextBuilder, Experience, SearchContextBuilder
+from .context import DEFAULT_MAX_FILES, ContextBuilder, Experience, SearchContextBuilder
 from .events import Event, JsonlSessionStore, SessionStore
 from .executor import (
     RestrictedLocalExecutor,
@@ -46,6 +46,7 @@ from .executor import (
     VerificationExecutor,
 )
 from .models import Model, ModelResponse, PROVIDER_CONTEXT_FIELDS, ToolCall
+from .navigation import RepositoryNavigator
 from .memory import MemoryError, MemoryIndex, MemoryStore, memory_index_budget
 from .policy import Decision, DefaultPolicy, Policy, PolicyContext, PolicyDecision
 from .provider_state import ProviderStateError
@@ -60,6 +61,7 @@ from .recall import (
 )
 from .recall_index import RecallIndex, RecallIndexError
 from .session import SessionProjection
+from .subagents import RuntimeToolExecutor, SubtaskContext, SubtaskManager
 from .tools import ToolExecutor, ToolRegistry, ToolResult, default_tools
 
 
@@ -133,7 +135,9 @@ class AgentRuntime:
         repeated_tool_failure_budget: int | None = None,
         empty_reply_retry_budget: int = 2,
         mode: str = "auto",
+        subagent_model_factory: Callable[[], Model] | None = None,
         max_model_calls: int | None = None,
+        navigation_max_files: int | None = None,
     ) -> None:
         self.model = model
         self.workspace = Path(workspace).expanduser().resolve()
@@ -145,7 +149,12 @@ class AgentRuntime:
         # Run mode is always re-derived at ``run()`` start, so Resume/Fork never
         # silently inherit a previous escalation (v1 resets per Run by design).
         self.mode = normalize_mode(mode)
+        if subagent_model_factory is not None and not callable(subagent_model_factory):
+            raise ValueError("subagent_model_factory 必须可调用")
+        self.subagent_model_factory = subagent_model_factory
+        self.subtasks: SubtaskManager | None = None
         self.max_model_calls = _budget(max_model_calls, "max_model_calls", minimum=1, allow_none=True)
+        self.navigation_max_files = _budget(navigation_max_files, "navigation_max_files", minimum=1, allow_none=True)
         self.executor = executor if executor is not None else RestrictedLocalExecutor(self.workspace)
         self.policy = policy if policy is not None else DefaultPolicy()
         self.session_store = (
@@ -183,6 +192,7 @@ class AgentRuntime:
         )
         if tools is None:
             self.tools = default_tools(
+                subagents=subagent_model_factory is not None,
                 recall=self.recall_enabled,
                 memory=self.memory_enabled,
                 memory_write=self.memory_write_enabled,
@@ -934,6 +944,7 @@ class AgentRuntime:
         interactive: bool | None = None,
         continue_session: bool = False,
         approval_callback: Callable[[str, Mapping[str, Any], PolicyDecision], bool] | None = None,
+        _subtask: SubtaskContext | None = None,
     ) -> RunResult:
         """Execute one task and return a stable result object."""
 
@@ -956,12 +967,18 @@ class AgentRuntime:
         session_parent_id = self._session_parent_id if is_session_run else None
         run_events: list[Event] = []
         total_usage: dict[str, Any] = {}
+        subtasks: SubtaskManager | None = None
+        self.subtasks = None
         own_model_calls = 0
         optional_readonly = set()
         if self.memory_enabled:
             optional_readonly.add("read_memory")
         if self.recall_enabled:
             optional_readonly.add("recall")
+        if _subtask is not None:
+            optional_readonly.add("repo_nav")
+        elif self.subagent_model_factory is not None:
+            optional_readonly.update(("repo_nav", "delegate_task", "manage_subtask"))
         visible_tool_filter = tool_filter_for_mode(
             run_capability.mode,
             is_interactive,
@@ -998,15 +1015,20 @@ class AgentRuntime:
 
         started_at = time.monotonic()
         paused_seconds = 0.0
-        budget = (
+        budget = _subtask.budget if _subtask is not None else (
             ModelCallBudget(self.max_model_calls or self.max_steps, self.max_duration_seconds)
-            if self.max_model_calls is not None else None
+            if self.subagent_model_factory is not None or self.max_model_calls is not None else None
+        )
+        navigator = _subtask.navigator if _subtask is not None else RepositoryNavigator(
+            self.workspace,
+            max_files=self.navigation_max_files or getattr(self.context_builder, "max_files", DEFAULT_MAX_FILES),
         )
 
         def check_execution_active() -> None:
             if budget is not None:
                 budget.check_active()
-
+            if _subtask is not None and _subtask.cancellation is not None:
+                _subtask.cancellation.check_active()
 
         def emit(
             event_type: str,
@@ -1017,9 +1039,14 @@ class AgentRuntime:
             provider_messages: Sequence[Mapping[str, Any]] | None = None,
         ) -> Event:
             payload = dict(payload or {})
+            if event_type == "subtask_finished":
+                # A task's terminal delivery owns accounting. Queries are free.
+                _merge_usage(total_usage, payload.get("usage", {}))
             if event_type in {"run_finished", "run_failed"}:
+                if subtasks is not None:
+                    subtasks.close(reason=str(payload.get("termination_reason", event_type)), parent_event_id=parent_id)
                 payload["own_model_calls"] = own_model_calls
-                payload["model_calls"] = budget.calls if budget is not None else own_model_calls
+                payload["model_calls"] = budget.calls if budget is not None and _subtask is None else own_model_calls
                 if budget is not None:
                     payload["model_call_budget"] = budget.snapshot()
                 usage = dict(total_usage)
@@ -1068,7 +1095,10 @@ class AgentRuntime:
                 if self.max_model_calls is not None and own_model_calls >= self.max_model_calls:
                     raise BudgetExceeded("model_call_budget_exhausted", "达到当前 Agent 的模型调用上限")
                 if budget is not None:
-                    budget.acquire()
+                    budget.acquire(
+                        reserve=_subtask.parent_reserve if _subtask is not None else 0,
+                        cancellation=_subtask.cancellation if _subtask is not None else None,
+                    )
                 elif time.monotonic() - started_at - paused_seconds >= self.max_duration_seconds:
                     raise BudgetExceeded("time_budget_exhausted", "达到运行时间上限")
                 own_model_calls += 1
@@ -1268,6 +1298,10 @@ class AgentRuntime:
         started_payload.update(run_capability.snapshot())
         if budget is not None:
             started_payload["model_call_budget"] = budget.snapshot()
+        if _subtask is not None:
+            started_payload["subtask"] = _subtask.metadata()
+        elif self.subagent_model_factory is not None:
+            started_payload["subagents"] = {"profiles": ["explorer", "reviewer"], "max_depth": 1, "max_tasks": 4}
         if self.no_progress_step_budget is not None:
             started_payload["no_progress_step_budget"] = self.no_progress_step_budget
         if self.repeated_tool_failure_budget is not None:
@@ -1333,6 +1367,27 @@ class AgentRuntime:
                 messages=messages,
             )
 
+        if self.subagent_model_factory is not None and _subtask is None:
+            assert budget is not None
+            trace_path = getattr(self.session_store, "path", None)
+            subtasks = SubtaskManager(
+                model_factory=self.subagent_model_factory,
+                parent_model=self.model,
+                workspace=self.workspace,
+                policy=self.policy,
+                mode=run_capability.mode.value,
+                executor=self.executor,
+                run_id=run_id,
+                session_id=self._session_id,
+                budget=budget,
+                navigator=navigator,
+                trace_path=Path(trace_path) if trace_path is not None else None,
+                emit=emit,
+                max_output_chars=self.max_observation_chars,
+                root_task=task,
+            )
+            self.subtasks = subtasks
+        runtime_policy = subtasks.policy if subtasks is not None else self.policy
         step = 0
         try:
             def append_message(
@@ -1374,8 +1429,11 @@ class AgentRuntime:
             turn_parent_id = lifecycle_event.event_id if lifecycle_event else started.event_id
 
             for step in range(1, self.max_steps + 1):
+                if subtasks is not None:
+                    subtasks.poll()
                 check_execution_active()
                 elapsed = time.monotonic() - started_at - paused_seconds
+                # The shared deadline includes approval pauses for every child.
                 if budget is None and elapsed > self.max_duration_seconds:
                     return self._failed(
                         emit,
@@ -1496,6 +1554,8 @@ class AgentRuntime:
                     step_value=step,
                     type_="model_responded",
                 )
+                if subtasks is not None:
+                    subtasks.poll()
                 check_execution_active()
                 if not response.tool_calls and not (response.text or "").strip():
                     # Some models occasionally end a step with an empty reply
@@ -1590,6 +1650,8 @@ class AgentRuntime:
                             text="模型未返回文本。",
                             finish_reason=response.finish_reason,
                         )
+                if subtasks is not None:
+                    subtasks.poll()
                 check_execution_active()
                 if not response.tool_calls:
                     final_text = response.text or "模型未返回文本。"
@@ -1610,6 +1672,18 @@ class AgentRuntime:
                             repeated_failure_count=verification_repeat_count,
                         )
                     )
+                    if subtasks is not None and (subtasks.pending_ids or subtasks.uncollected_ids):
+                        missing_subtasks = "pending_subtasks" if subtasks.pending_ids else "uncollected_subtasks"
+                        outstanding = (*subtasks.pending_ids, *subtasks.uncollected_ids)
+                        completion = replace(
+                            completion, accepted=False, reason="还有未交付的子任务",
+                            missing=(*completion.missing, missing_subtasks),
+                            feedback=(completion.feedback + "\n请用 manage_subtask 的 wait/get 收取结果，或 cancel 取消待执行任务："
+                                      + ", ".join(outstanding)).strip(),
+                            status="blocked" if completion.status == "blocked" else "rejected_continue",
+                            termination_reason=(completion.termination_reason if completion.status == "blocked"
+                                                else missing_subtasks),
+                        )
                     if not completion.accepted:
                         completion_rejections += 1
                         if (
@@ -1735,6 +1809,8 @@ class AgentRuntime:
                     )
 
                 for call in response.tool_calls:
+                    if subtasks is not None:
+                        subtasks.poll()
                     check_execution_active()
                     proposal = emit(
                         "tool_proposed",
@@ -1751,7 +1827,7 @@ class AgentRuntime:
                         side_effects_authorized=run_capability.side_effects_authorized,
                         memory_write_authorized=run_capability.memory_write_authorized,
                     )
-                    decision = self.policy.decide(call.name, call.arguments, context)
+                    decision = runtime_policy.decide(call.name, call.arguments, context)
                     policy_event = emit(
                         "policy_decided",
                         {
@@ -1799,7 +1875,7 @@ class AgentRuntime:
                                 parent_id=policy_event.event_id,
                             )
                             context.side_effects_authorized = True
-                            decision = self.policy.decide(call.name, call.arguments, context)
+                            decision = runtime_policy.decide(call.name, call.arguments, context)
                             policy_event = emit(
                                 "policy_decided",
                                 {
@@ -1858,7 +1934,14 @@ class AgentRuntime:
                         )
                         try:
                             executor = RuntimeToolExecutor(
-                                self.executor,
+                                subtasks.executor if subtasks is not None else self.executor,
+                                navigator,
+                                (lambda arguments: subtasks.delegate(
+                                    arguments, parent_event_id=started_tool.event_id,
+                                )) if subtasks is not None else None,
+                                (lambda arguments: subtasks.manage(
+                                    arguments, parent_event_id=started_tool.event_id,
+                                )) if subtasks is not None else None,
                                 (lambda arguments: self._run_recall(
                                     arguments,
                                     message_ledger=message_ledger,
@@ -1896,6 +1979,8 @@ class AgentRuntime:
                                 turn_parent_id = changed_event.event_id
                     if decision.decision is Decision.DENY:
                         turn_parent_id = finished_tool.event_id
+                    if subtasks is not None:
+                        subtasks.observe(call.name, call.arguments, result, parent_event_id=finished_tool.event_id)
                     execution_sequence = len(execution_evidence)
                     execution_evidence.append(
                         ToolExecutionEvidence(
@@ -2192,36 +2277,6 @@ class AgentRuntime:
             usage=dict(failed_event.usage or {}),
             model_calls=int(failed_event.payload["model_calls"]),
         )
-
-
-class RuntimeToolExecutor:
-    """Route runtime-owned tools while retaining the selected file executor."""
-
-    def __init__(
-        self, base: ToolExecutor,
-        recall: Callable[[Mapping[str, Any]], ToolResult] | None = None,
-        read_memory: Callable[[Mapping[str, Any]], ToolResult] | None = None,
-        remember: Callable[[Mapping[str, Any]], ToolResult] | None = None,
-    ) -> None:
-        self.base = base
-        self.recall = recall
-        self.read_memory = read_memory
-        self.remember = remember
-
-    def execute(self, tool_name: str, arguments: Mapping[str, Any]) -> ToolResult:
-        if tool_name == "recall":
-            if self.recall is None:
-                raise ValueError("当前 Runtime 未启用 recall")
-            return self.recall(arguments)
-        if tool_name == "read_memory":
-            if self.read_memory is None:
-                raise ValueError("当前 Runtime 未启用工作区记忆")
-            return self.read_memory(arguments)
-        if tool_name == "remember":
-            if self.remember is None:
-                raise ValueError("当前 Runtime 未启用工作区记忆写入")
-            return self.remember(arguments)
-        return self.base.execute(tool_name, arguments)
 
 
 def _assistant_message(response: ModelResponse) -> dict[str, Any]:

@@ -73,6 +73,23 @@ class RunCommandTool(BaseTool):
     }
 
 
+class RepoNavTool(BaseTool):
+    name = "repo_nav"
+    description = (
+        "按任务线索查询当前工作区的 Python/JavaScript/TypeScript 静态导入图，返回预算内的候选文件、符号和行号。"
+        "仅是定位线索，可能不完整；用 read_file 读取并核实。"
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "task": {"type": "string", "minLength": 1, "maxLength": 8_000},
+            "budget_chars": {"type": "integer", "minimum": 512, "maximum": 8_000, "default": 4_000},
+        },
+        "required": ["task"],
+        "additionalProperties": False,
+    }
+
+
 class RecallTool(BaseTool):
     name = "recall"
     description = (
@@ -230,6 +247,7 @@ class ManageSubtaskTool(BaseTool):
 
 def default_tools(
     *,
+    subagents: bool = False,
     recall: bool = False,
     memory: bool = False,
     memory_write: bool = False,
@@ -241,6 +259,8 @@ def default_tools(
         tools.append(ReadMemoryTool())
     if memory_write:
         tools.append(RememberTool())
+    if subagents:
+        tools.extend([RepoNavTool(), DelegateTaskTool(), ManageSubtaskTool()])
     return ToolRegistry(tools)
 
 
@@ -249,8 +269,11 @@ __all__ = [
     "SearchCodeTool",
     "ApplyPatchTool",
     "RunCommandTool",
+    "RepoNavTool",
     "RecallTool",
     "ReadMemoryTool",
     "RememberTool",
+    "DelegateTaskTool",
+    "ManageSubtaskTool",
     "default_tools",
 ]

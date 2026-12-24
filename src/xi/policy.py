@@ -63,8 +63,8 @@ class DefaultPolicy(Policy):
     """
 
     allowed_tools = frozenset({
-        "read_file", "search_code", "apply_patch", "run_command", "recall",
-        "read_memory", "remember",
+        "read_file", "search_code", "apply_patch", "run_command", "repo_nav", "recall",
+        "read_memory", "remember", "delegate_task", "manage_subtask",
     })
     safe_command_patterns = (
         r"^(?:python(?:3)?|py)(?:\.exe)?\s+-m\s+(?:pytest|unittest)(?:\s+.*)?$",
