@@ -12,6 +12,7 @@ htmlcov/
 .env
 .env.*
 !.env.example
+xi-models.json
 *.provider-state/
 provider-state.key
 .venv/

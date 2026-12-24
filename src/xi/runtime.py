@@ -1059,70 +1059,78 @@ class AgentRuntime:
         def request_model(messages, definitions, *, step, parent_id) -> tuple[ModelResponse, Event]:
             nonlocal own_model_calls, last_model_event_id
             last_model_event_id = parent_id
-            check_execution_active()
-            if _has_provider_context(messages):
-                self._check_provider_identity(self._provider_context_identity)
-            else:
-                self._provider_context_identity = None
-            if self.max_model_calls is not None and own_model_calls >= self.max_model_calls:
-                raise BudgetExceeded("model_call_budget_exhausted", "达到当前 Agent 的模型调用上限")
-            if budget is not None:
-                budget.acquire()
-            elif time.monotonic() - started_at - paused_seconds >= self.max_duration_seconds:
-                raise BudgetExceeded("time_budget_exhausted", "达到运行时间上限")
-            own_model_calls += 1
-            request_event = emit(
-                "model_requested",
-                {
-                    "step": step,
-                    "message_count": len(messages),
-                    "message_event_ids": _message_event_ids(message_ledger, len(messages)),
-                    "tool_count": len(definitions),
-                    "messages": _trace_messages(messages, self.max_observation_chars),
-                    **({"provider_context_omitted": True} if _has_provider_context(messages) else {}),
-                    "tools": [definition.get("function", {}).get("name", "") for definition in definitions],
-                    **getattr(self.model, "trace_metadata", {}),
-                },
-                parent_id=parent_id,
-                provider_messages=messages,
-            )
-            last_model_event_id = request_event.event_id
-            stream_setter = getattr(self.model, "set_stream_observer", None)
-
-            def check_stream_active():
+            while True:
                 check_execution_active()
-                if budget is None and time.monotonic() - started_at - paused_seconds >= self.max_duration_seconds:
+                if _has_provider_context(messages):
+                    self._check_provider_identity(self._provider_context_identity)
+                else:
+                    self._provider_context_identity = None
+                if self.max_model_calls is not None and own_model_calls >= self.max_model_calls:
+                    raise BudgetExceeded("model_call_budget_exhausted", "达到当前 Agent 的模型调用上限")
+                if budget is not None:
+                    budget.acquire()
+                elif time.monotonic() - started_at - paused_seconds >= self.max_duration_seconds:
                     raise BudgetExceeded("time_budget_exhausted", "达到运行时间上限")
-
-            def stream_progress(kind, payload):
-                check_stream_active()
-                details = dict(payload)
-                if "text" in details:
-                    details["text"] = _clip(details["text"], self.max_observation_chars)
-                emit(kind, {"step": step, **details}, parent_id=request_event.event_id)
-
-            if callable(stream_setter):
-                stream_setter(stream_progress, check_active=check_stream_active)
-            try:
-                response = ModelResponse.from_value(self.model.complete(messages, definitions))
-                if response.provider_context:
-                    self._provider_context_identity = getattr(self.model, "provider_context_identity", None)
-                return response, request_event
-            except BaseException as exc:
-                failed_usage = getattr(exc, "usage", {}) or {}
-                _merge_usage(total_usage, failed_usage)
-                failed_request = emit(
-                    "model_request_failed",
-                    {"step": step, "error": str(exc), **getattr(self.model, "trace_metadata", {}),
-                     **({"timing": exc.timing} if getattr(exc, "timing", None) else {})},
-                    parent_id=request_event.event_id,
-                    usage=failed_usage,
+                own_model_calls += 1
+                request_event = emit(
+                    "model_requested",
+                    {
+                        "step": step,
+                        "message_count": len(messages),
+                        "message_event_ids": _message_event_ids(message_ledger, len(messages)),
+                        "tool_count": len(definitions),
+                        "messages": _trace_messages(messages, self.max_observation_chars),
+                        **({"provider_context_omitted": True} if _has_provider_context(messages) else {}),
+                        "tools": [definition.get("function", {}).get("name", "") for definition in definitions],
+                        **getattr(self.model, "trace_metadata", {}),
+                    },
+                    parent_id=parent_id,
+                    provider_messages=messages,
                 )
-                last_model_event_id = failed_request.event_id
-                raise
-            finally:
+                last_model_event_id = request_event.event_id
+                stream_setter = getattr(self.model, "set_stream_observer", None)
+
+                def check_stream_active():
+                    check_execution_active()
+                    if budget is None and time.monotonic() - started_at - paused_seconds >= self.max_duration_seconds:
+                        raise BudgetExceeded("time_budget_exhausted", "达到运行时间上限")
+
+                def stream_progress(kind, payload):
+                    check_stream_active()
+                    details = dict(payload)
+                    if "text" in details:
+                        details["text"] = _clip(details["text"], self.max_observation_chars)
+                    emit(kind, {"step": step, **details}, parent_id=request_event.event_id)
+
                 if callable(stream_setter):
-                    stream_setter(None)
+                    stream_setter(stream_progress, check_active=check_stream_active)
+                try:
+                    response = ModelResponse.from_value(self.model.complete(messages, definitions))
+                    if response.provider_context:
+                        self._provider_context_identity = getattr(self.model, "provider_context_identity", None)
+                    return response, request_event
+                except BaseException as exc:
+                    failed_usage = getattr(exc, "usage", {}) or {}
+                    _merge_usage(total_usage, failed_usage)
+                    failed_request = emit(
+                        "model_request_failed",
+                        {"step": step, "error": str(exc), **getattr(self.model, "trace_metadata", {}),
+                         **({"timing": exc.timing} if getattr(exc, "timing", None) else {})},
+                        parent_id=request_event.event_id,
+                        usage=failed_usage,
+                    )
+                    last_model_event_id = failed_request.event_id
+                    if not isinstance(exc, Exception) or isinstance(exc, BudgetExceeded):
+                        raise
+                    advance = getattr(self.model, "advance_after_error", None)
+                    switch = advance(exc) if callable(advance) else None
+                    if switch is None:
+                        raise
+                    switched = emit("model_failover", switch, parent_id=failed_request.event_id)
+                    last_model_event_id = parent_id = switched.event_id
+                finally:
+                    if callable(stream_setter):
+                        stream_setter(None)
 
         def resolve_approval(
             call: ToolCall,

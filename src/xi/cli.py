@@ -86,8 +86,8 @@ from .events import Event, JsonlSessionStore
 from .goals import GoalError, GoalStore
 from .executor import DockerExecutor, DryRunExecutor, RestrictedLocalExecutor
 from .executor import ToolResultVerificationExecutor
-from .model_config import add_stream_arguments
-from .models import OpenAICompatibleModel, ScriptedModel
+from .model_config import add_profile_arguments, add_stream_arguments, list_profiles, resolve_model_selection
+from .models import ScriptedModel
 from .memory import MemoryError, MemoryStore
 from .mcp import MCPDispatchExecutor, MCPError, MCPServerManager
 from .policy import DefaultPolicy
@@ -258,6 +258,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model", help="OpenAI-compatible 模型名")
     parser.add_argument("--base-url", help="OpenAI-compatible API base URL")
     parser.add_argument("--api-key", help="API key；也可使用 XI_API_KEY/OPENAI_API_KEY")
+    add_profile_arguments(parser)
     add_stream_arguments(parser)
     parser.add_argument(
         "--context-strategy",
@@ -595,6 +596,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "recall":
         return _run_recall_command(parser, args)
     load_dotenv(dotenv_path=Path.cwd() / ".env", override=False)
+    if args.list_profiles:
+        try:
+            catalog = list_profiles(config_path=args.model_config)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if args.json:
+            print(json.dumps(catalog, ensure_ascii=False))
+        elif not catalog["profiles"]:
+            _console.print(Text("尚无命名配置；请通过 --model-config 指定连接配置文件。"))
+        else:
+            for profile in catalog["profiles"]:
+                marker = "*" if profile["name"] == catalog["default_profile"] else " "
+                key_state = "已设置" if profile["key_configured"] else "未设置"
+                _console.print(Text(
+                    f"{marker} {profile['name']}  {profile['model']}  {profile['endpoint_host']}  "
+                    f"{profile['api_key_env']}={key_state}"
+                ))
+        return 0
+    if args.script and (args.profile or args.model_config or args.failover or args.fallback_profile):
+        parser.error("--script 不能与命名模型配置或 --failover 混用")
+    if not args.script:
+        try:
+            args._model_selection = _resolve_model_selection(args)
+        except ValueError as exc:
+            parser.error(str(exc))
     projection: SessionProjection | None = None
     session_action: str | None = None
     if args.command == "resume":
@@ -1601,13 +1627,17 @@ def _build_model(args: argparse.Namespace):
         if not path.is_file():
             raise FileNotFoundError(f"script 文件不存在: {path}")
         return ScriptedModel(_load_script(path))
-    return OpenAICompatibleModel(
-        model=args.model,
-        base_url=args.base_url,
-        api_key=args.api_key,
-        timeout_seconds=args.model_timeout,
-        max_retries=args.model_max_retries,
-        stream=bool(getattr(args, "stream", False)),
+    selection = getattr(args, "_model_selection", None) or _resolve_model_selection(args)
+    return selection.build_model()
+
+
+def _resolve_model_selection(args: argparse.Namespace):
+    return resolve_model_selection(
+        config_path=args.model_config, profile=args.profile, failover=args.failover,
+        fallback_profiles=args.fallback_profile, model=args.model,
+        base_url=args.base_url, api_key=args.api_key,
+        timeout_seconds=args.model_timeout, max_retries=args.model_max_retries,
+        stream=getattr(args, "stream", None),
         connect_timeout_seconds=getattr(args, "model_connect_timeout", None),
         read_timeout_seconds=getattr(args, "model_read_timeout", None),
         total_timeout_seconds=getattr(args, "model_total_timeout", None),
@@ -1685,6 +1715,15 @@ def _print_event(event) -> None:
     print(event.to_json(), flush=True)
 
 
+def _render_model_routing_event(event) -> None:
+    if event.type == "model_failover":
+        payload = event.payload
+        _error_console.print(Text(
+            f"模型配置切换：{payload['from']['profile']} → {payload['to']['profile']}"
+            f"（{payload['reason']}）", style="yellow",
+        ))
+
+
 class ModelStreamRenderer:
     """Show provisional text immediately, without printing the final answer twice."""
 
@@ -1734,6 +1773,8 @@ class ModelStreamRenderer:
                 _error_console.print(Text("响应未完整完成，未执行该响应中的工具调用。", style="yellow"))
         if self.interactive:
             _render_interactive_event(event)
+        else:
+            _render_model_routing_event(event)
 
     def finish_result(self, result) -> None:
         self.end_line()
@@ -1742,6 +1783,7 @@ class ModelStreamRenderer:
 
 
 def _render_interactive_event(event) -> None:
+    _render_model_routing_event(event)
     payload = event.payload
     if event.type == "model_requested":
         _console.print(Text(f"思考中（第 {payload.get('step')} 步）…", style="dim"))
