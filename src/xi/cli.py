@@ -91,6 +91,8 @@ from .memory import MemoryError, MemoryStore
 from .mcp import MCPDispatchExecutor, MCPError, MCPServerManager
 from .policy import DefaultPolicy
 from .replay import ReplayError, load_trace
+from .recall import redact_text
+from .recall_index import RecallIndex, RecallIndexError
 from .runtime import AgentRuntime
 from .session import SessionProjection, SessionProjectionError, project_session
 from .tools import ToolExecutor
@@ -123,6 +125,10 @@ _HELP_TEXT = """Xi 常用命令
   xi memory rebuild            从 events.jsonl 重建 topics
   xi memory consolidate        检查过期/重复（默认只报告）
   （启动时加 --memory=read 才会注入；模型写入用 --memory=write）
+
+检索
+  xi recall "关键词"           搜索当前工作区已保存的 trace（M3 FTS5）
+  xi recall "关键词" --trace-dir DIR --recall-rebuild
 
 目标
   xi goal create "描述"         创建跨 Run 的持久目标
@@ -216,6 +222,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="任务结束后保留 worktree 供人工检查；默认自动回收",
     )
     parser.add_argument("--trace", help="JSONL trace 路径；默认写入 .xi/traces")
+    parser.add_argument(
+        "--trace-dir",
+        help="xi recall 搜索的 trace 目录；默认 <workspace>/.xi/traces",
+    )
+    parser.add_argument(
+        "--recall-rebuild",
+        action="store_true",
+        help="xi recall 时强制重建 FTS5 索引",
+    )
+    parser.add_argument(
+        "--recall-limit",
+        type=int,
+        default=5,
+        help="xi recall 返回条数（1–5，默认 5）",
+    )
+    parser.add_argument(
+        "--recall-offset",
+        type=int,
+        default=0,
+        help="xi recall 分页偏移（默认 0）",
+    )
     parser.add_argument(
         "--at-event",
         help="fork 的来源 run_finished event_id",
@@ -499,6 +526,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--context-budget-chars 必须是正整数")
     if args.memory_older_than_days <= 0 or args.memory_stale_days <= 0:
         parser.error("--memory-older-than-days / --memory-stale-days 必须是正整数")
+    if not 1 <= args.recall_limit <= 5:
+        parser.error("--recall-limit 必须在 1–5 之间")
+    if args.recall_offset < 0:
+        parser.error("--recall-offset 必须是 >=0 的整数")
     if args.max_files <= 0:
         parser.error("--max-files 必须是正整数")
     if args.completion_rejection_budget <= 0 or args.repeated_failure_budget <= 0:
@@ -543,6 +574,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_help_command(parser, args)
     if args.command == "memory":
         return _run_memory_command(parser, args)
+    if args.command == "recall":
+        return _run_recall_command(parser, args)
     load_dotenv(dotenv_path=Path.cwd() / ".env", override=False)
     projection: SessionProjection | None = None
     session_action: str | None = None
@@ -1150,6 +1183,122 @@ def _run_help_command(parser: argparse.ArgumentParser, args: argparse.Namespace)
         print(build_parser().format_help())
         return 0
     parser.error("help 只支持 memory 或 all；完整参数用 xi --help")
+
+
+def _run_recall_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    query = " ".join(args.command_args).strip()
+    if not query:
+        parser.error('用法：xi recall "关键词" [--trace-dir DIR] [--recall-rebuild]')
+
+    workspace = Path(args.workspace or Path.cwd()).expanduser().resolve()
+    if not workspace.is_dir():
+        parser.error(f"工作区不是目录: {workspace}")
+    trace_dir = (
+        Path(args.trace_dir).expanduser()
+        if args.trace_dir
+        else workspace / ".xi" / "traces"
+    )
+    if not trace_dir.is_absolute():
+        trace_dir = (Path.cwd() / trace_dir).resolve()
+    if not trace_dir.is_dir():
+        _error_console.print(
+            Text(f"trace 目录不存在: {trace_dir}", style="red")
+        )
+        return 1
+    traces = sorted(p for p in trace_dir.glob("*.jsonl") if p.is_file() and not p.is_symlink())
+    if not traces:
+        print(f"没有找到 trace: {trace_dir}")
+        return 0
+
+    try:
+        with RecallIndex(workspace) as index:
+            if not index.available:
+                _error_console.print(
+                    Text(f"FTS5 索引不可用：{index.error}", style="red")
+                )
+                return 1
+            indexed = 0
+            skipped = 0
+            truncated = 0
+            entries = 0
+            for trace in traces:
+                report = index.sync_trace_file(
+                    trace,
+                    force=args.recall_rebuild,
+                )
+                entries += report["entries"]
+                if report["indexed"]:
+                    indexed += 1
+                else:
+                    skipped += 1
+                if report["truncated"]:
+                    truncated += 1
+            result = index.search(
+                query,
+                offset=args.recall_offset,
+                limit=args.recall_limit,
+                max_chars=1200,
+                traces=traces,
+            )
+            counts = {"traces": len(traces), "entries": entries}
+    except RecallIndexError as exc:
+        _error_console.print(Text(f"recall 失败：{exc}", style="red"))
+        return 1
+
+    hits = [
+        {
+            "source_trace": hit.source_trace,
+            "source_event_id": hit.source_event_id,
+            "role": hit.role,
+            "type": hit.type,
+            "step": hit.step,
+            "score": hit.score,
+            "snippet": hit.snippet,
+            "truncated": hit.truncated,
+        }
+        for hit in result.hits
+    ]
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "query": redact_text(query),
+                    "trace_dir": str(trace_dir),
+                    "traces": len(traces),
+                    "indexed": indexed,
+                    "skipped": skipped,
+                    "truncated_traces": truncated,
+                    "index_counts": counts,
+                    "hits": hits,
+                    "next_offset": result.next_offset,
+                    "scan_truncated": result.scan_truncated,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    print(
+        f"查询：{redact_text(query)}  "
+        f"（trace {len(traces)} 个，索引 {indexed} 个，跳过 {skipped} 个）"
+    )
+    if not hits:
+        print("未命中。")
+        return 0
+    for hit in hits:
+        print(
+            f"\n[{hit['score']}] {hit['source_trace'] or '?'} "
+            f"event={hit['source_event_id']} role={hit['role']}"
+        )
+        print(hit["snippet"])
+        if hit["truncated"]:
+            print("…（片段已截断）")
+    if result.next_offset is not None:
+        print(f"\n下一页：--recall-offset {result.next_offset}")
+    if result.scan_truncated or truncated:
+        print("注意：索引或候选数量达到上限，结果可能不完整。")
+    return 0
 
 
 def _run_memory_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
