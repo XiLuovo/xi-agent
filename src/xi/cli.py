@@ -39,7 +39,7 @@ except ImportError:  # pragma: no cover - exercised only in dependency-free inst
 
         def print(self, *values: Any, **_kwargs: Any) -> None:
             rendered = " ".join(_strip_markup(str(value)) for value in values)
-            print(rendered, file=self._stream)
+            print(rendered, file=self._stream, end=_kwargs.get("end", "\n"), flush=True)
 
     class Panel:
         def __init__(self, value: Any, **kwargs: Any) -> None:
@@ -86,6 +86,7 @@ from .events import Event, JsonlSessionStore
 from .goals import GoalError, GoalStore
 from .executor import DockerExecutor, DryRunExecutor, RestrictedLocalExecutor
 from .executor import ToolResultVerificationExecutor
+from .model_config import add_stream_arguments
 from .models import OpenAICompatibleModel, ScriptedModel
 from .memory import MemoryError, MemoryStore
 from .mcp import MCPDispatchExecutor, MCPError, MCPServerManager
@@ -257,6 +258,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model", help="OpenAI-compatible 模型名")
     parser.add_argument("--base-url", help="OpenAI-compatible API base URL")
     parser.add_argument("--api-key", help="API key；也可使用 XI_API_KEY/OPENAI_API_KEY")
+    add_stream_arguments(parser)
     parser.add_argument(
         "--context-strategy",
         choices=("search", "repo-map", "repo-graph"),
@@ -668,7 +670,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if requested_trace != projection.source:
             parser.error("resume 会继续写入原 trace，不能通过 --trace 改写到其他文件")
 
-    display_on_append = _print_event if args.json else (_render_interactive_event if prompt is None else None)
+    stream_renderer = ModelStreamRenderer(interactive=prompt is None)
+    display_on_append = _print_event if args.json else stream_renderer
     if goal_run is None:
         on_append = display_on_append
     else:
@@ -793,11 +796,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 continue_session=projection is not None,
             )
             if not args.json:
-                _console.print(Text(result.text))
+                stream_renderer.finish_result(result)
                 _error_console.print(Text(f"trace: {trace_path}", style="dim"))
             exit_code = 130 if result.termination_reason == "interrupted" else (0 if result.success else 1)
         else:
-            exit_code = _interactive_loop(runtime, trace_path)
+            exit_code = _interactive_loop(runtime, trace_path, stream_renderer=stream_renderer)
     except KeyboardInterrupt:
         _error_console.print("\n已退出。")
         exit_code = 130
@@ -1604,6 +1607,10 @@ def _build_model(args: argparse.Namespace):
         api_key=args.api_key,
         timeout_seconds=args.model_timeout,
         max_retries=args.model_max_retries,
+        stream=bool(getattr(args, "stream", False)),
+        connect_timeout_seconds=getattr(args, "model_connect_timeout", None),
+        read_timeout_seconds=getattr(args, "model_read_timeout", None),
+        total_timeout_seconds=getattr(args, "model_total_timeout", None),
     )
 
 
@@ -1676,6 +1683,62 @@ def _resolve_fork_trace_path(
 
 def _print_event(event) -> None:
     print(event.to_json(), flush=True)
+
+
+class ModelStreamRenderer:
+    """Show provisional text immediately, without printing the final answer twice."""
+
+    def __init__(self, *, interactive=False) -> None:
+        self.interactive = interactive
+        self.parts: list[str] = []
+        self.line_open = False
+        self.final_received = False
+        self.tool_notice = False
+
+    def end_line(self) -> None:
+        if self.line_open:
+            _console.print()
+            self.line_open = False
+
+    def __call__(self, event) -> None:
+        payload = event.payload
+        if event.type == "model_requested":
+            self.end_line()
+            self.parts, self.final_received, self.tool_notice = [], False, False
+        elif event.type == "model_stream_delta":
+            text = payload.get("text", "")
+            if text:
+                self.parts.append(text)
+                _console.print(Text(text), end="", soft_wrap=True)
+                self.line_open = True
+            if payload.get("tool_arguments_characters") and not self.tool_notice:
+                self.end_line()
+                _error_console.print(Text("正在接收工具参数…", style="dim"))
+                self.tool_notice = True
+            return
+        elif event.type == "model_stream_progress":
+            if not self.parts:
+                stage = "等待首个数据片段" if payload.get("first_chunk_seconds") is None else "模型正在生成"
+                _error_console.print(Text(f"{stage}（{payload.get('elapsed_seconds', 0):.1f}s）…", style="dim"))
+            return
+        elif event.type == "model_stream_finished":
+            self.end_line()
+            _error_console.print(Text(f"模型响应完成：{payload.get('elapsed_seconds', 0):.1f}s", style="dim"))
+            return
+        elif event.type == "model_responded":
+            self.final_received = bool(payload.get("timing", {}).get("stream")) and not payload.get("tool_calls")
+        elif event.type == "model_request_failed":
+            self.end_line()
+            self.final_received = False
+            if self.parts or self.tool_notice:
+                _error_console.print(Text("响应未完整完成，未执行该响应中的工具调用。", style="yellow"))
+        if self.interactive:
+            _render_interactive_event(event)
+
+    def finish_result(self, result) -> None:
+        self.end_line()
+        if not (result.success and self.final_received and "".join(self.parts) == result.text):
+            _console.print(Text(result.text, style=None if result.success else "red"))
 
 
 def _render_interactive_event(event) -> None:
@@ -1808,7 +1871,7 @@ def _interactive_memory_command(runtime: AgentRuntime, argument: str) -> None:
     )
 
 
-def _interactive_loop(runtime: AgentRuntime, trace_path: Path) -> int:
+def _interactive_loop(runtime: AgentRuntime, trace_path: Path, *, stream_renderer=None) -> int:
     _console.print(
         Panel.fit(
             "输入任务开始；[bold]/help[/bold] 查看命令；[bold]/exit[/bold] 退出。",
@@ -1841,9 +1904,10 @@ def _interactive_loop(runtime: AgentRuntime, trace_path: Path) -> int:
         # 一起复制，粘贴出去会污染答案。成功/失败只用颜色区分，颜色不会
         # 进入剪贴板。
         _console.print()
-        _console.print(
-            Text(result.text, style=None if result.success else "red"),
-        )
+        if stream_renderer is not None:
+            stream_renderer.finish_result(result)
+        else:
+            _console.print(Text(result.text, style=None if result.success else "red"))
 
 
 __all__ = ["build_parser", "main"]

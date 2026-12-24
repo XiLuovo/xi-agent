@@ -108,11 +108,14 @@ class SessionStore(Protocol):
 class MemorySessionStore:
     """An in-memory adapter useful for tests and embedding."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, on_append: Callable[[Event], None] | None = None) -> None:
         self._events: list[Event] = []
+        self._on_append = on_append
 
     def append(self, event: Event) -> None:
         self._events.append(event)
+        if self._on_append is not None:
+            self._on_append(event)
 
     @property
     def events(self) -> list[Event]:

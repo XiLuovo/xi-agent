@@ -1087,6 +1087,22 @@ class AgentRuntime:
                 provider_messages=messages,
             )
             last_model_event_id = request_event.event_id
+            stream_setter = getattr(self.model, "set_stream_observer", None)
+
+            def check_stream_active():
+                check_execution_active()
+                if budget is None and time.monotonic() - started_at - paused_seconds >= self.max_duration_seconds:
+                    raise BudgetExceeded("time_budget_exhausted", "达到运行时间上限")
+
+            def stream_progress(kind, payload):
+                check_stream_active()
+                details = dict(payload)
+                if "text" in details:
+                    details["text"] = _clip(details["text"], self.max_observation_chars)
+                emit(kind, {"step": step, **details}, parent_id=request_event.event_id)
+
+            if callable(stream_setter):
+                stream_setter(stream_progress, check_active=check_stream_active)
             try:
                 response = ModelResponse.from_value(self.model.complete(messages, definitions))
                 if response.provider_context:
@@ -1104,6 +1120,9 @@ class AgentRuntime:
                 )
                 last_model_event_id = failed_request.event_id
                 raise
+            finally:
+                if callable(stream_setter):
+                    stream_setter(None)
 
         def resolve_approval(
             call: ToolCall,
@@ -1455,6 +1474,7 @@ class AgentRuntime:
                             for call in response.tool_calls
                         ],
                         "finish_reason": response.finish_reason,
+                        **({"timing": response.timing} if response.timing else {}),
                         **({"provider_context_keys": sorted(response.provider_context)} if response.provider_context else {}),
                         **getattr(self.model, "trace_metadata", {}),
                     },
@@ -1535,6 +1555,7 @@ class AgentRuntime:
                                         for call in retried.tool_calls
                                     ],
                                     "finish_reason": retried.finish_reason,
+                                    **({"timing": retried.timing} if retried.timing else {}),
                                     **({"provider_context_keys": sorted(retried.provider_context)} if retried.provider_context else {}),
                                     **getattr(self.model, "trace_metadata", {}),
                                 },

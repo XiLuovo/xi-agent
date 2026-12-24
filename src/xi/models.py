@@ -10,8 +10,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import json
+import math
 import os
 from typing import Any, Callable, Mapping, Protocol, Sequence
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 
@@ -79,6 +81,7 @@ class ModelResponse:
     tool_calls: list[ToolCall] = field(default_factory=list)
     usage: dict[str, Any] = field(default_factory=dict)
     finish_reason: str | None = None
+    timing: dict[str, Any] = field(default_factory=dict)
     # Opaque provider continuation state; never display or persist its body.
     provider_context: dict[str, str] = field(default_factory=dict, repr=False)
 
@@ -128,6 +131,7 @@ class ModelResponse:
             tool_calls=calls,
             usage=dict(usage) if isinstance(usage, Mapping) else {},
             finish_reason=value.get("finish_reason"),
+            timing=dict(value.get("timing") or {}),
             provider_context={key: item for key, item in (value.get("provider_context") or {}).items()
                               if key in PROVIDER_CONTEXT_FIELDS and isinstance(item, str)},
         )
@@ -212,14 +216,27 @@ class OpenAICompatibleModel:
         timeout_seconds: float | None = None,
         max_retries: int | None = None,
         client: Any | None = None,
+        inherit_environment: bool = True,
+        stream: bool = False,
+        connect_timeout_seconds: float | None = None,
+        read_timeout_seconds: float | None = None,
+        total_timeout_seconds: float | None = None,
+        async_client_factory: Callable[..., Any] | None = None,
     ) -> None:
-        self.model = model or os.getenv("XI_MODEL") or os.getenv("OPENAI_MODEL") or "gpt-4o-mini"
-        self.api_key = api_key or os.getenv("XI_API_KEY") or os.getenv("OPENAI_API_KEY")
-        self.base_url = base_url or os.getenv("XI_BASE_URL") or os.getenv("OPENAI_BASE_URL")
+        env = os.environ if inherit_environment else {}
+        self.model = model or env.get("XI_MODEL") or env.get("OPENAI_MODEL") or "gpt-4o-mini"
+        self.api_key = api_key or env.get("XI_API_KEY") or env.get("OPENAI_API_KEY")
+        self.base_url = base_url or env.get("XI_BASE_URL") or env.get("OPENAI_BASE_URL")
         self.temperature = temperature
+        self.stream = stream
+        self._stream_observer = None
+        self._stream_check_active = None
+        self._async_client_factory = async_client_factory
+        if stream and client is not None:
+            raise ValueError("流式模式使用 async_client_factory，不能复用同步 client")
         configured_timeout = timeout_seconds
         if configured_timeout is None:
-            raw_timeout = os.getenv("XI_MODEL_TIMEOUT", "60")
+            raw_timeout = env.get("XI_MODEL_TIMEOUT", "60")
             try:
                 configured_timeout = float(raw_timeout)
             except ValueError as exc:
@@ -227,13 +244,33 @@ class OpenAICompatibleModel:
         self.timeout_seconds = max(float(configured_timeout), 0.1)
         configured_retries = max_retries
         if configured_retries is None:
-            raw_retries = os.getenv("XI_MODEL_MAX_RETRIES", "2")
+            raw_retries = env.get("XI_MODEL_MAX_RETRIES", "0" if stream else "2")
             try:
                 configured_retries = int(raw_retries)
             except ValueError as exc:
                 raise ValueError("XI_MODEL_MAX_RETRIES 必须是整数") from exc
         self.max_retries = max(int(configured_retries), 0)
+        if stream and self.max_retries:
+            raise ValueError("流式模式不使用 SDK 隐式重试，请设置 max_retries=0")
+        self.connect_timeout_seconds = float(connect_timeout_seconds if connect_timeout_seconds is not None else min(self.timeout_seconds, 10))
+        self.read_timeout_seconds = float(read_timeout_seconds if read_timeout_seconds is not None else self.timeout_seconds)
+        self.total_timeout_seconds = float(total_timeout_seconds if total_timeout_seconds is not None else 180)
+        if any(not math.isfinite(value) or value <= 0 for value in (
+            self.connect_timeout_seconds, self.read_timeout_seconds, self.total_timeout_seconds,
+        )):
+            raise ValueError("模型分阶段超时必须是有限正数")
         self._client = client
+
+    def set_stream_observer(self, observer=None, *, check_active=None) -> None:
+        self._stream_observer = observer
+        self._stream_check_active = check_active
+
+    @property
+    def trace_metadata(self) -> dict[str, Any]:
+        return {
+            "profile": None, "model": self.model,
+            "endpoint_host": urlsplit(self.base_url).hostname if self.base_url else "api.openai.com",
+        }
 
     @property
     def provider_context_identity(self) -> str:
@@ -241,15 +278,14 @@ class OpenAICompatibleModel:
 
     @property
     def worst_case_seconds(self) -> float:
-        """Upper bound on one ``complete`` call, retries included.
+        """Streaming deadline, or the legacy timeout/retry estimate.
 
-        ``timeout_seconds`` bounds a single HTTP attempt, not the call: the SDK
-        retries, so wall-clock is roughly ``timeout × (max_retries + 1)`` plus
-        backoff between attempts. Callers that impose their own kill deadline
-        need this number, or they will kill the agent mid-retry and lose the
-        Trace instead of letting it fail cleanly.
+        Legacy HTTP timeouts apply per network operation, so callers still need
+        an outer watchdog. Streaming uses an explicit whole-request deadline.
         """
 
+        if self.stream:
+            return self.total_timeout_seconds
         attempts = self.max_retries + 1
         backoff = 8.0 * self.max_retries
         return self.timeout_seconds * attempts + backoff
@@ -257,6 +293,7 @@ class OpenAICompatibleModel:
     @property
     def client(self) -> Any:
         if self._client is None:
+            import httpx
             try:
                 from openai import OpenAI
             except ImportError as exc:  # pragma: no cover - dependency is declared
@@ -266,7 +303,8 @@ class OpenAICompatibleModel:
                 raise RuntimeError("未找到 API key，请设置 XI_API_KEY 或 OPENAI_API_KEY")
             kwargs: dict[str, Any] = {
                 "api_key": client_api_key,
-                "timeout": self.timeout_seconds,
+                "timeout": httpx.Timeout(self.timeout_seconds, connect=self.connect_timeout_seconds,
+                                         read=self.read_timeout_seconds),
                 # Set explicitly: the SDK default is 2, which silently makes a
                 # call take up to three times ``timeout_seconds``.
                 "max_retries": self.max_retries,
@@ -290,6 +328,28 @@ class OpenAICompatibleModel:
             kwargs["tools"] = [dict(item) for item in tools]
         if self.temperature is not None:
             kwargs["temperature"] = self.temperature
+        if self.stream:
+            import httpx
+            from .chat_stream import StreamRequestError, open_stream_client, receive_chat_stream
+
+            factory = self._async_client_factory or open_stream_client
+            client_kwargs = {"api_key": self.api_key or ("not-required" if self.base_url else None),
+                             "timeout": httpx.Timeout(self.timeout_seconds, connect=self.connect_timeout_seconds,
+                                                      read=self.read_timeout_seconds),
+                             "max_retries": 0, "default_headers": {"User-Agent": "xi-agent/0.1.0"}}
+            if self.base_url:
+                client_kwargs["base_url"] = self.base_url
+            timeouts = {"connect": self.connect_timeout_seconds, "read": self.read_timeout_seconds,
+                        "total": self.total_timeout_seconds}
+            try:
+                payload = receive_chat_stream(lambda: factory(**client_kwargs), kwargs,
+                    total_timeout=self.total_timeout_seconds, observer=self._stream_observer,
+                    check_active=self._stream_check_active)
+            except StreamRequestError as exc:
+                exc.timing["timeouts"] = timeouts
+                raise
+            payload["timing"]["timeouts"] = timeouts
+            return ModelResponse.from_value(payload)
         response = self.client.chat.completions.create(**kwargs)
         payload = _normalize_chat_completion(response)
         raw_text = payload["content"] or ""
