@@ -117,12 +117,6 @@ class DefaultPolicy(Policy):
                 f"answer 模式不暴露工作区工具，已拒绝: {tool_name}",
                 "tool_allowlist",
             )
-        if tool_name in self.additional_readonly_tools:
-            return PolicyDecision(
-                Decision.ALLOW,
-                "MCP tool explicitly trusted as read-only",
-                "mcp_readonly_allowlist",
-            )
         if tool_name in SIDE_EFFECT_TOOLS and not context.side_effects_authorized:
             # Capability Gating v1 (spec 6.3): side-effect tools need an
             # authorization decision before anything else runs. Interactive
@@ -133,6 +127,12 @@ class DefaultPolicy(Policy):
             if context.interactive and context.mode == "auto":
                 return PolicyDecision(Decision.ASK, reason, "capability_gate")
             return PolicyDecision(Decision.DENY, reason, "capability_gate")
+        if tool_name in self.additional_readonly_tools:
+            return PolicyDecision(
+                Decision.ALLOW,
+                "MCP tool explicitly trusted as read-only",
+                "mcp_readonly_allowlist",
+            )
         path_decision = self._check_paths(tool_name, arguments, context.workspace)
         if path_decision is not None:
             return path_decision

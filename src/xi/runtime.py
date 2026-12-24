@@ -335,6 +335,55 @@ class AgentRuntime:
             run_events.append(event)
             return event
 
+        def resolve_approval(
+            call: ToolCall,
+            decision: PolicyDecision,
+            policy_event: Event,
+        ) -> tuple[PolicyDecision, Event]:
+            """Resolve one ASK without changing the Run's capability state."""
+
+            nonlocal paused_seconds
+            emit(
+                "approval_requested",
+                {"call_id": call.id, "tool": call.name, "arguments": call.arguments},
+                parent_id=policy_event.event_id,
+            )
+            approved = self.auto_approve
+            approval_error: str | None = None
+            if not approved and is_interactive and approve is not None:
+                approval_wait_started = time.monotonic()
+                try:
+                    approved = bool(approve(call.name, call.arguments, decision))
+                except Exception as exc:
+                    approval_error = str(exc)
+                    approved = False
+                finally:
+                    waited = time.monotonic() - approval_wait_started
+                    paused_seconds += waited
+            if approved:
+                reason = "人工确认通过"
+            elif approval_error:
+                reason = f"确认流程失败: {approval_error}"
+            else:
+                reason = "未获得人工确认"
+            decision = PolicyDecision(
+                Decision.ALLOW if approved else Decision.DENY,
+                reason,
+                "approval",
+            )
+            policy_event = emit(
+                "policy_decided",
+                {
+                    "call_id": call.id,
+                    "tool": call.name,
+                    "decision": decision.decision.value,
+                    "reason": decision.reason,
+                    "rule": decision.rule,
+                },
+                parent_id=policy_event.event_id,
+            )
+            return decision, policy_event
+
         context_strategy = _adapter_name(self.context_builder, attribute="strategy")
         completion_contract_name = _adapter_name(self.completion_contract)
         context_error: Exception | None = None
@@ -815,31 +864,13 @@ class AgentRuntime:
                             },
                             parent_id=policy_event.event_id,
                         )
-                    if decision.decision is Decision.ASK:
-                        emit(
-                            "approval_requested",
-                            {"call_id": call.id, "tool": call.name, "arguments": call.arguments},
-                            parent_id=policy_event.event_id,
-                        )
-                        approved = self.auto_approve
-                        approval_error: str | None = None
-                        if not approved and is_interactive and approve is not None:
-                            approval_wait_started = time.monotonic()
-                            try:
-                                approved = bool(approve(call.name, call.arguments, decision))
-                            except Exception as exc:
-                                approval_error = str(exc)
-                                approved = False
-                            finally:
-                                paused_seconds += time.monotonic() - approval_wait_started
-                        if approved:
-                            approval_reason = "人工确认通过"
-                            # Capability Gating v1 (spec 4.3): one explicit
-                            # confirmation unlocks side effects for the
-                            # remainder of this Run only. Later calls skip the
-                            # gate but still pass ordinary Policy checks.
+                    if capability_gated and decision.decision is Decision.ASK:
+                        decision, policy_event = resolve_approval(call, decision, policy_event)
+                        if decision.decision is Decision.ALLOW:
+                            # A capability grant does not authorize this call:
+                            # check ordinary policy with the updated Run state.
                             run_capability.escalate(AUTHORIZATION_USER_APPROVAL)
-                            emit(
+                            escalated_event = emit(
                                 "capability_escalated",
                                 {
                                     "capability": WORKSPACE_MUTATION,
@@ -848,26 +879,24 @@ class AgentRuntime:
                                 },
                                 parent_id=policy_event.event_id,
                             )
-                        elif approval_error:
-                            approval_reason = f"确认流程失败: {approval_error}"
-                        else:
-                            approval_reason = "未获得人工确认"
-                        decision = PolicyDecision(
-                            Decision.ALLOW if approved else Decision.DENY,
-                            approval_reason,
-                            "approval",
-                        )
-                        policy_event = emit(
-                            "policy_decided",
-                            {
-                                "call_id": call.id,
-                                "tool": call.name,
-                                "decision": decision.decision.value,
-                                "reason": decision.reason,
-                                "rule": decision.rule,
-                            },
-                            parent_id=policy_event.event_id,
-                        )
+                            context.side_effects_authorized = True
+                            decision = self.policy.decide(call.name, call.arguments, context)
+                            policy_event = emit(
+                                "policy_decided",
+                                {
+                                    "call_id": call.id,
+                                    "tool": call.name,
+                                    "decision": decision.decision.value,
+                                    "reason": decision.reason,
+                                    "rule": decision.rule,
+                                },
+                                parent_id=escalated_event.event_id,
+                            )
+                            # Subsequent denials belong to ordinary policy;
+                            # the capability grant remains valid for this Run.
+                            capability_gated = False
+                    if decision.decision is Decision.ASK:
+                        decision, policy_event = resolve_approval(call, decision, policy_event)
                     if decision.decision is Decision.DENY:
                         # Capability Gating v1 (spec 6.4): the model must
                         # receive actionable feedback that says the side
