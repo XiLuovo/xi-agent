@@ -77,6 +77,7 @@ from .completion import (
 from .context import (
     DEFAULT_MAX_FILES,
     ContextBuilder,
+    Experience,
     RepoGraphContextBuilder,
     RepoMapContextBuilder,
     SearchContextBuilder,
@@ -167,6 +168,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--context-budget-chars",
         type=int,
         help="显式启用上下文压缩的字符预算；默认关闭（不是 token 计数）",
+    )
+    parser.add_argument(
+        "--experience",
+        help=(
+            "既往经验文件（文本/Markdown）；作为带出处的 system-reminder 注入首条"
+            "系统提示，并在 run_started 记录 sha256。默认关闭"
+        ),
     )
     parser.add_argument(
         "--max-files",
@@ -459,6 +467,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     if not source_workspace.exists() or not source_workspace.is_dir():
         parser.error(f"工作区不是目录: {source_workspace}")
+    experience: Experience | None = None
+    if args.experience:
+        try:
+            experience = Experience.from_path(args.experience)
+        except ValueError as exc:
+            _error_console.print(Text(f"经验文件不可用：{exc}", style="red"))
+            return 2
     worktree_manager: WorktreeManager | None = None
     worktree_record = None
     workspace = source_workspace
@@ -579,6 +594,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             additional_readonly_tools=additional_readonly_tools,
             session_store=store,
             context_builder=_build_context_builder(context_strategy, max_files=args.max_files),
+            experience=experience,
             completion_contract=completion_contract,
             max_steps=args.max_steps,
             max_duration_seconds=(

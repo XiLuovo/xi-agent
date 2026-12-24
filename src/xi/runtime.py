@@ -36,7 +36,7 @@ from .compaction import (
     ContextCompactor,
     DeterministicCompactor,
 )
-from .context import ContextBuilder, SearchContextBuilder
+from .context import ContextBuilder, Experience, SearchContextBuilder
 from .events import Event, JsonlSessionStore, SessionStore
 from .executor import (
     RestrictedLocalExecutor,
@@ -90,6 +90,7 @@ class AgentRuntime:
         executor: ToolExecutor | None = None,
         session_store: SessionStore | None = None,
         context_builder: ContextBuilder | None = None,
+        experience: Experience | None = None,
         completion_contract: CompletionContract | None = None,
         max_steps: int = 20,
         max_duration_seconds: float = 300.0,
@@ -137,6 +138,9 @@ class AgentRuntime:
             else JsonlSessionStore(_default_trace_path(self.workspace))
         )
         self.context_builder = context_builder if context_builder is not None else SearchContextBuilder()
+        if experience is not None and not isinstance(experience, Experience):
+            raise ValueError("experience 必须是 Experience 或 None")
+        self.experience = experience
         self.completion_contract = (
             completion_contract
             if completion_contract is not None
@@ -344,6 +348,8 @@ class AgentRuntime:
                 )
             else:
                 system = self.context_builder.build(task, self.workspace)
+                if self.experience is not None:
+                    system = system + "\n\n" + self.experience.render()
                 messages = [{"role": "system", "content": system}]
                 context_characters = len(system)
         except Exception as exc:
@@ -365,6 +371,8 @@ class AgentRuntime:
             ),
         }
         started_payload.update(_completion_contract_metadata(self.completion_contract))
+        if self.experience is not None:
+            started_payload["experience"] = self.experience.metadata()
         started_payload["verification_environment"] = _verification_executor_metadata(
             self.verification_executor
         )

@@ -23,6 +23,7 @@ from .compaction import (
 )
 from .context import (
     ContextBuilder,
+    Experience,
     RepoGraphContextBuilder,
     RepoMapContextBuilder,
     SearchContextBuilder,
@@ -55,6 +56,7 @@ __all__ = [
     "PermissiveCompletionContract",
     "ToolExecutionEvidence",
     "ContextBuilder",
+    "Experience",
     "SearchContextBuilder",
     "RepoGraphContextBuilder",
     "RepoMapContextBuilder",

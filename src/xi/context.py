@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ast
+from dataclasses import dataclass
+import hashlib
 import os
 from pathlib import Path
 import re
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle guard
     from .repomap import MapSelection
@@ -19,6 +21,57 @@ DEFAULT_MAX_FILES = 4_000
 class ContextBuilder(Protocol):
     def build(self, task: str, workspace: Path) -> str:
         ...
+
+
+@dataclass(frozen=True, slots=True)
+class Experience:
+    """一次 Run 注入的既往经验。
+
+    经验是**线索不是事实**：它来自较早的任务，代码可能已经变了。因此注入文本
+    自带一句「使用前用当前代码或测试核实」，并在 ``run_started`` 里记录来源与
+    sha256，使「这次运行看到过哪份经验」可审计、可复现。
+
+    只有显式传入 ``--experience`` 时才会出现；默认关闭，以免污染既有基线。
+    """
+
+    text: str
+    source: str
+    sha256: str
+
+    @classmethod
+    def from_path(cls, path: str | Path) -> "Experience":
+        target = Path(path).expanduser().resolve()
+        if not target.is_file():
+            raise ValueError(f"经验文件不存在: {target}")
+        try:
+            raw = target.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            raise ValueError(f"无法读取经验文件 {target}: {exc}") from exc
+        text = raw.strip()
+        if not text:
+            raise ValueError(f"经验文件为空: {target}")
+        return cls(
+            text=text,
+            source=str(target),
+            sha256=hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+        )
+
+    def render(self) -> str:
+        return (
+            "<system-reminder>\n"
+            "以下经验来自同一仓库中较早的任务，只是线索不是事实；"
+            "使用前必须用当前代码或测试核实，冲突时以当前代码为准。\n"
+            f"经验来源：{self.source}（sha256 {self.sha256[:12]}）\n\n"
+            f"{self.text}\n"
+            "</system-reminder>"
+        )
+
+    def metadata(self) -> dict[str, Any]:
+        return {
+            "source": self.source,
+            "sha256": self.sha256,
+            "chars": len(self.text),
+        }
 
 
 class SearchContextBuilder:
@@ -665,6 +718,7 @@ def _load_instructions(workspace: Path, limit: int) -> str:
 __all__ = [
     "DEFAULT_MAX_FILES",
     "ContextBuilder",
+    "Experience",
     "SearchContextBuilder",
     "RepoMapContextBuilder",
     "RepoGraphContextBuilder",
