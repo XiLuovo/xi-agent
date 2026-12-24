@@ -53,6 +53,10 @@ class SessionProjection:
     session_id: str = ""
     recovery: RecoveryPoint | None = None
     context_budget_chars: int | None = None
+    # v1.1 Message Ledger checkpoint: index-aligned source event ids for the
+    # projected messages.  Empty when the checkpoint predates the ledger or
+    # when tail reconstruction changed the message count.
+    message_event_ids: tuple[str | None, ...] = ()
 
 
 def project_session(
@@ -160,6 +164,13 @@ def project_session(
         context_budget_chars = None
     if context_budget_chars is not None and context_budget_chars <= 0:
         context_budget_chars = None
+    raw_event_ids = checkpoint_event.payload.get("message_event_ids")
+    message_event_ids: tuple[str | None, ...] = ()
+    if isinstance(raw_event_ids, list) and len(raw_event_ids) == len(messages):
+        message_event_ids = tuple(
+            value if isinstance(value, str) and value else None
+            for value in raw_event_ids
+        )
     return SessionProjection(
         source=trace.source,
         session_id=final_event.session_id or final_event.run_id,
@@ -178,6 +189,7 @@ def project_session(
             else None
         ),
         context_budget_chars=context_budget_chars,
+        message_event_ids=message_event_ids,
     )
 
 

@@ -73,6 +73,44 @@ class RunCommandTool(BaseTool):
     }
 
 
+class RecallTool(BaseTool):
+    name = "recall"
+    description = (
+        "按组号精确展开，或按关键词搜索当前 Trace 中被压缩掉的历史消息。"
+        "结果带 source_event_id，只是线索；使用前必须用当前代码或测试核实。"
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "description": "关键词；与 group 二选一",
+            },
+            "group": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "压缩摘要中的组号（从 1 开始）；与 query 二选一",
+            },
+            "offset": {
+                "type": "integer",
+                "minimum": 0,
+                "default": 0,
+                "description": "结果偏移，用于分页",
+            },            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 5,
+                "default": 5,
+                "description": "本次最多返回的消息条数",
+            },
+        },
+        "anyOf": [{"required": ["query"]}, {"required": ["group"]}],
+        "additionalProperties": False,
+    }
+
+
 class ReadMemoryTool(BaseTool):
     name = "read_memory"
     description = (
@@ -192,10 +230,13 @@ class ManageSubtaskTool(BaseTool):
 
 def default_tools(
     *,
+    recall: bool = False,
     memory: bool = False,
     memory_write: bool = False,
 ) -> ToolRegistry:
     tools = [ReadFileTool(), SearchCodeTool(), ApplyPatchTool(), RunCommandTool()]
+    if recall:
+        tools.append(RecallTool())
     if memory:
         tools.append(ReadMemoryTool())
     if memory_write:
@@ -208,6 +249,7 @@ __all__ = [
     "SearchCodeTool",
     "ApplyPatchTool",
     "RunCommandTool",
+    "RecallTool",
     "ReadMemoryTool",
     "RememberTool",
     "default_tools",

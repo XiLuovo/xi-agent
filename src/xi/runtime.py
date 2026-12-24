@@ -46,8 +46,23 @@ from .executor import (
 from .models import Model, ModelResponse, ToolCall
 from .memory import MemoryError, MemoryIndex, MemoryStore, memory_index_budget
 from .policy import Decision, DefaultPolicy, Policy, PolicyContext, PolicyDecision
+from .recall import (
+    MAX_QUERY_CHARS,
+    MAX_TOTAL_CHARS,
+    RecallHit,
+    canonical_entries,
+    content_hash,
+    redact_text,
+    search,
+)
+from .recall_index import RecallIndex, RecallIndexError
 from .session import SessionProjection
 from .tools import ToolExecutor, ToolRegistry, ToolResult, default_tools
+
+
+_MAX_RECALL_CALLS = 3
+_MAX_RECALL_RUN_CHARS = 3_600
+_MAX_RECALL_TRACE_BYTES = 50 * 1024 * 1024
 
 
 @dataclass(slots=True)
@@ -102,6 +117,7 @@ class AgentRuntime:
         session_id: str | None = None,
         context_budget_chars: int | None = None,
         compactor: ContextCompactor | None = None,
+        recall: str = "off",
         memory: str = "off",
         workspace_metadata: Mapping[str, Any] | None = None,
         patch_reviewer: Any | None = None,
@@ -148,6 +164,10 @@ class AgentRuntime:
         self.context_budget_chars = _budget(
             context_budget_chars, "context_budget_chars", minimum=1, allow_none=True
         )
+        self.recall_mode = _recall_mode(recall)
+        self.recall_enabled = self.recall_mode == "on" or (
+            self.recall_mode == "auto" and self.context_budget_chars is not None
+        )
         self.memory_mode = _memory_mode(memory)
         self.memory_write_enabled = self.memory_mode == "write"
         self.memory_enabled = self.memory_mode in {"read", "write"}
@@ -156,6 +176,7 @@ class AgentRuntime:
         )
         if tools is None:
             self.tools = default_tools(
+                recall=self.recall_enabled,
                 memory=self.memory_enabled,
                 memory_write=self.memory_write_enabled,
             )
@@ -166,6 +187,13 @@ class AgentRuntime:
         for additional_tool in additional_tools:
             self.tools.register(additional_tool)
         self.additional_readonly_tools = frozenset(additional_readonly_tools)
+        if self.recall_enabled and not any(
+            definition.get("function", {}).get("name") == "recall"
+            for definition in self.tools.definitions()
+        ):
+            # A caller-supplied registry may omit recall even when the mode
+            # says it is available; do not advertise a tool that is not there.
+            self.recall_enabled = False
         if self.memory_enabled and not any(
             definition.get("function", {}).get("name") == "read_memory"
             for definition in self.tools.definitions()
@@ -204,6 +232,7 @@ class AgentRuntime:
         self.patch_reviewer = patch_reviewer
         self._worktree_created_emitted = False
         self._conversation: list[dict[str, Any]] = []
+        self._conversation_meta: list[dict[str, Any]] = []
         self._session_id = session_id or uuid4().hex
         self._session_parent_id: str | None = None
         self._forked_from: dict[str, str] | None = None
@@ -222,6 +251,7 @@ class AgentRuntime:
 
     def reset_conversation(self) -> None:
         self._conversation.clear()
+        self._conversation_meta.clear()
         self._last_compaction_fingerprint = None
 
     def restore_session(self, projection: SessionProjection) -> None:
@@ -240,6 +270,10 @@ class AgentRuntime:
         if projection.last_event_id not in stored_event_ids:
             raise ValueError("当前 session store 不包含待恢复 trace 的最后事件")
         self._conversation = deepcopy(list(projection.messages))
+        self._conversation_meta = _ledger_for_messages(
+            self._conversation,
+            getattr(projection, "message_event_ids", ()),
+        )
         self._session_id = projection.session_id or projection.run_id
         self._session_parent_id = projection.last_event_id
         self._forked_from = None
@@ -273,6 +307,10 @@ class AgentRuntime:
         if any(True for _event in self.session_store.events):
             raise ValueError("fork 必须写入空的新 trace")
         self._conversation = deepcopy(list(projection.messages))
+        self._conversation_meta = _ledger_for_messages(
+            self._conversation,
+            getattr(projection, "message_event_ids", ()),
+        )
         self._session_id = uuid4().hex
         self._session_parent_id = None
         self._recovered_from = None
@@ -283,6 +321,417 @@ class AgentRuntime:
             "run_id": projection.run_id,
             "event_id": projection.last_event_id,
         }
+
+    def _run_recall(
+        self,
+        arguments: Mapping[str, Any],
+        *,
+        message_ledger: Sequence[Mapping[str, Any]],
+        emit: Callable[..., Event],
+        state: dict[str, int] | None = None,
+        cache: dict[Any, Any] | None = None,
+        current_messages: Sequence[Mapping[str, Any]] | None = None,
+    ) -> ToolResult:
+        if set(arguments) - {"query", "group", "offset", "limit"}:
+            raise ValueError("recall 包含未支持的参数")
+        has_query = arguments.get("query") is not None
+        has_group = arguments.get("group") is not None
+        if has_query == has_group:
+            raise ValueError("query 与 group 必须二选一")
+        query = arguments.get("query")
+        if has_query:
+            if not isinstance(query, str):
+                raise ValueError("query 必须是文本")
+            query = query.strip()
+            if not query:
+                raise ValueError("query 不能为空")
+            if len(query) > MAX_QUERY_CHARS:
+                raise ValueError(f"query 不能超过 {MAX_QUERY_CHARS} 字符")
+        group = arguments.get("group")
+        if has_group:
+            if isinstance(group, bool) or not isinstance(group, int) or group < 1:
+                raise ValueError("group 必须是 >=1 的整数")
+        offset = arguments.get("offset", 0)
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError("offset 必须是 >=0 的整数")
+        limit = arguments.get("limit", 5)
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 5:
+            raise ValueError("limit 必须在 1–5 之间")
+
+        remaining = _MAX_RECALL_RUN_CHARS
+        if state is not None:
+            remaining = max(0, _MAX_RECALL_RUN_CHARS - int(state.get("chars", 0)))
+            if int(state.get("calls", 0)) >= _MAX_RECALL_CALLS or remaining <= 0:
+                output = {
+                    "hits": [],
+                    "budget_exhausted": True,
+                    "message": "recall 预算已用尽（每次 Run 最多 3 次、合计 3,600 字符）。",
+                }
+                emit(
+                    "recall_called",
+                    {
+                        "query": redact_text(query) if has_query else None,
+                        "group": group if has_group else None,
+                        "budget_exhausted": True,
+                        "chars": 0,
+                    },
+                )
+                return ToolResult(
+                    output=json.dumps(output, ensure_ascii=False),
+                    success=False,
+                )
+
+        trace_path = getattr(self.session_store, "path", None)
+        trace_size: int | None = None
+        if has_query and trace_path is not None:
+            try:
+                trace_size = Path(trace_path).stat().st_size
+            except OSError:
+                trace_size = None
+
+        current_ids = {
+            meta.get("event_id")
+            for meta in message_ledger
+            if isinstance(meta, Mapping) and isinstance(meta.get("event_id"), str)
+        }
+        current_hashes = {
+            content_hash(str(message.get("content") or ""))
+            for message in (current_messages or ())
+            if str(message.get("content") or "").strip()
+        }
+        source_trace = str(trace_path) if trace_path is not None else None
+
+        if (
+            has_query
+            and trace_path is not None
+            and trace_size is not None
+            and trace_size > _MAX_RECALL_TRACE_BYTES
+        ):
+            assert isinstance(query, str)
+            return self._run_indexed_recall(
+                query=query,
+                offset=offset,
+                limit=limit,
+                remaining=remaining,
+                trace_path=trace_path,
+                current_ids=current_ids,
+                current_hashes=current_hashes,
+                source_trace=source_trace,
+                emit=emit,
+                state=state,
+            )
+
+        events = list(self.session_store.events)
+
+        if has_query:
+            assert isinstance(query, str)
+            cache_key = _recall_cache_key(self.session_store, events)
+            cached = cache.get(cache_key) if cache is not None else None
+            if cached is None:
+                cached = canonical_entries(events)
+                if cache is not None:
+                    cache[cache_key] = cached
+            entries, scan_truncated = cached
+            result = search(
+                entries,
+                query,
+                offset=offset,
+                limit=limit,
+                max_chars=min(MAX_TOTAL_CHARS, remaining),
+                exclude_event_ids=current_ids,
+                exclude_hashes=current_hashes,
+                scan_truncated=scan_truncated,
+            )
+            hits = [_recall_hit_payload(hit) for hit in result.hits]
+            chars = sum(len(str(hit.get("snippet") or "")) for hit in hits)
+            query_redacted = redact_text(query)
+            query_sha256 = hashlib.sha256(query.encode("utf-8")).hexdigest()
+            output = {
+                "query": query_redacted,
+                "offset": offset,
+                "limit": limit,
+                "source_trace": source_trace,
+                "hits": hits,
+                "next_offset": result.next_offset,
+                "truncated": result.truncated,
+                "scan_truncated": result.scan_truncated,
+                "total": result.total,
+                "message": (
+                    f"查询命中 {result.total} 条，返回 {len(hits)} 条。"
+                    if hits
+                    else f"未命中（已搜索 {len(entries)} 条 canonical 条目）。"
+                ),
+            }
+            if result.scan_truncated:
+                output["message"] += " 注意：Trace 条目超过扫描上限，尾部未搜索。"
+            emit(
+                "recall_called",
+                {
+                    "query": query_redacted,
+                    "query_sha256": query_sha256,
+                    "offset": offset,
+                    "limit": limit,
+                    "hit_event_ids": [
+                        hit.get("source_event_id") for hit in hits
+                    ],
+                    "chars": chars,
+                    "truncated": result.truncated,
+                    "scan_truncated": result.scan_truncated,
+                    "total": result.total,
+                    "next_offset": result.next_offset,
+                    "budget_remaining": max(0, remaining - chars),
+                },
+            )
+            if state is not None:
+                state["calls"] = int(state.get("calls", 0)) + 1
+                state["chars"] = int(state.get("chars", 0)) + chars
+            return ToolResult(
+                output=json.dumps(output, ensure_ascii=False),
+                metadata={"query_sha256": query_sha256, "hits": len(hits)},
+            )
+
+        # Group numbers are local to one compaction.  Prefer the newest
+        # manifest that contains the requested group; resolving an older
+        # compaction needs a compaction id, which is M1b scope.
+        manifests = [
+            event
+            for event in events
+            if event.type == "context_compacted"
+            and isinstance(event.payload.get("manifest"), Mapping)
+        ]
+        selected_entry: Mapping[str, Any] | None = None
+        selected_event: Event | None = None
+        for event in reversed(manifests):
+            manifest = event.payload["manifest"]
+            for entry in manifest.get("dropped_groups", []) or []:
+                if isinstance(entry, Mapping) and entry.get("group") == group:
+                    selected_entry = entry
+                    selected_event = event
+                    break
+            if selected_entry is not None:
+                break
+
+        if selected_entry is None or selected_event is None:
+            output = {
+                "group": group,
+                "offset": offset,
+                "limit": limit,
+                "hits": [],
+                "next_offset": None,
+                "truncated": False,
+                "manifest_available": bool(manifests),
+                "message": (
+                    "manifest 不可用：该 Trace 可能由旧版本产生，或还没有发生压缩。"
+                    if not manifests
+                    else f"未找到第 {group} 组的压缩记录。"
+                ),
+            }
+            emit(
+                "recall_called",
+                {
+                    "group": group,
+                    "offset": offset,
+                    "limit": limit,
+                    "hit_event_ids": [],
+                    "chars": 0,
+                    "truncated": False,
+                    "manifest_available": bool(manifests),
+                },
+            )
+            return ToolResult(output=json.dumps(output, ensure_ascii=False))
+
+        event_by_id = {event.event_id: event for event in events}
+        roles = list(selected_entry.get("roles") or [])
+        event_ids = list(selected_entry.get("event_ids") or [])
+        items: list[dict[str, Any]] = []
+        for index, event_id in enumerate(event_ids):
+            role = roles[index] if index < len(roles) else "unknown"
+            if isinstance(event_id, str) and event_id in current_ids:
+                continue
+            if not isinstance(event_id, str) or not event_id or event_id not in event_by_id:
+                items.append(
+                    {
+                        "source_event_id": event_id if isinstance(event_id, str) else None,
+                        "observed_in_event_id": selected_event.event_id,
+                        "group": group,
+                        "step": _step_from_entry(selected_entry),
+                        "role": role,
+                        "type": None,
+                        "snippet": "",
+                        "available": False,
+                        "message": "该消息没有可解析的 source event；旧 Trace 未记录 ledger。",
+                    }
+                )
+                continue
+            event = event_by_id[event_id]
+            event_role, content = _recall_event_content(event)
+            snippet_limit = min(240, max(1, remaining))
+            snippet, clipped = _clip_recall_text(content, snippet_limit)
+            snippet = redact_text(snippet)
+            items.append(
+                {
+                    "source_event_id": event_id,
+                    "observed_in_event_id": selected_event.event_id,
+                    "group": group,
+                    "step": event.payload.get("step"),
+                    "role": role if role != "unknown" else event_role,
+                    "type": event.type,
+                    "snippet": snippet,
+                    "available": True,
+                    "truncated": clipped,
+                }
+            )
+
+        page = items[offset : offset + limit]
+        hits: list[dict[str, Any]] = []
+        total_chars = 0
+        max_chars = min(MAX_TOTAL_CHARS, remaining)
+        for item in page:
+            length = len(str(item.get("snippet") or ""))
+            if total_chars + length > max_chars:
+                break
+            hits.append(item)
+            total_chars += length
+        truncated = len(hits) < len(page) and bool(page)
+        next_offset = offset + len(hits)
+        if next_offset >= len(items):
+            next_offset = None
+        output = {
+            "group": group,
+            "offset": offset,
+            "limit": limit,
+            "source_trace": source_trace,
+            "hits": hits,
+            "next_offset": next_offset,
+            "truncated": truncated,
+            "manifest_available": True,
+            "message": (
+                f"第 {group} 组共 {len(items)} 条可回查消息；本次返回 {len(hits)} 条。"
+                if hits
+                else f"第 {group} 组没有可返回的消息（可能已在当前上下文）。"
+            ),
+        }
+        emit(
+            "recall_called",
+            {
+                "group": group,
+                "offset": offset,
+                "limit": limit,
+                "hit_event_ids": [item.get("source_event_id") for item in hits],
+                "chars": total_chars,
+                "truncated": truncated,
+                "next_offset": next_offset,
+                "budget_remaining": max(0, remaining - total_chars),
+            },
+        )
+        if state is not None:
+            state["calls"] = int(state.get("calls", 0)) + 1
+            state["chars"] = int(state.get("chars", 0)) + total_chars
+        return ToolResult(
+            output=json.dumps(output, ensure_ascii=False),
+            metadata={"group": group, "hits": len(hits)},
+        )
+
+    def _run_indexed_recall(
+        self,
+        *,
+        query: str,
+        offset: int,
+        limit: int,
+        remaining: int,
+        trace_path: Any,
+        current_ids: set[str],
+        current_hashes: set[str],
+        source_trace: str | None,
+        emit: Callable[..., Event],
+        state: dict[str, int] | None,
+    ) -> ToolResult:
+        query_redacted = redact_text(query)
+        query_sha256 = hashlib.sha256(query.encode("utf-8")).hexdigest()
+        try:
+            with RecallIndex(self.workspace) as index:
+                if not index.available:
+                    raise RecallIndexError(index.error or "FTS5 索引不可用")
+                sync = index.sync_trace_file(trace_path)
+                result = index.search(
+                    query,
+                    offset=offset,
+                    limit=limit,
+                    max_chars=min(MAX_TOTAL_CHARS, remaining),
+                    exclude_event_ids=current_ids,
+                    exclude_hashes=current_hashes,
+                    trace=trace_path,
+                )
+        except RecallIndexError as exc:
+            output = {
+                "query": query_redacted,
+                "hits": [],
+                "indexed": False,
+                "error": "index_unavailable",
+                "message": f"Trace 过大，FTS5 索引不可用：{exc}",
+            }
+            emit(
+                "recall_called",
+                {
+                    "query": query_redacted,
+                    "query_sha256": query_sha256,
+                    "indexed": False,
+                    "chars": 0,
+                    "error": "index_unavailable",
+                },
+            )
+            return ToolResult(
+                output=json.dumps(output, ensure_ascii=False),
+                success=False,
+            )
+        hits = [_recall_hit_payload(hit) for hit in result.hits]
+        chars = sum(len(str(hit.get("snippet") or "")) for hit in hits)
+        scan_truncated = bool(result.scan_truncated or sync.get("truncated"))
+        output = {
+            "query": query_redacted,
+            "offset": offset,
+            "limit": limit,
+            "source_trace": source_trace,
+            "indexed": True,
+            "trace_entries": int(sync.get("entries", 0)),
+            "hits": hits,
+            "next_offset": result.next_offset,
+            "truncated": result.truncated,
+            "scan_truncated": scan_truncated,
+            "total": result.total,
+            "message": (
+                f"索引命中 {result.total} 条，返回 {len(hits)} 条。"
+                if hits
+                else f"未命中（索引了 {int(sync.get('entries', 0))} 条 canonical 条目）。"
+            ),
+        }
+        if scan_truncated:
+            output["message"] += " 注意：索引条目超过上限，尾部未索引。"
+        emit(
+            "recall_called",
+            {
+                "query": query_redacted,
+                "query_sha256": query_sha256,
+                "offset": offset,
+                "limit": limit,
+                "indexed": True,
+                "trace_entries": int(sync.get("entries", 0)),
+                "hit_event_ids": [hit.get("source_event_id") for hit in hits],
+                "chars": chars,
+                "truncated": result.truncated,
+                "scan_truncated": scan_truncated,
+                "total": result.total,
+                "next_offset": result.next_offset,
+                "budget_remaining": max(0, remaining - chars),
+            },
+        )
+        if state is not None:
+            state["calls"] = int(state.get("calls", 0)) + 1
+            state["chars"] = int(state.get("chars", 0)) + chars
+        return ToolResult(
+            output=json.dumps(output, ensure_ascii=False),
+            metadata={"query_sha256": query_sha256, "hits": len(hits), "indexed": True},
+        )
 
     def _run_memory_read(
         self,
@@ -492,6 +941,8 @@ class AgentRuntime:
         optional_readonly = set()
         if self.memory_enabled:
             optional_readonly.add("read_memory")
+        if self.recall_enabled:
+            optional_readonly.add("recall")
         visible_tool_filter = tool_filter_for_mode(
             run_capability.mode,
             is_interactive,
@@ -500,6 +951,12 @@ class AgentRuntime:
 
         def visible_definitions() -> list[Mapping[str, Any]]:
             definitions = self.tools.definitions()
+            if not self.recall_enabled:
+                definitions = [
+                    definition
+                    for definition in definitions
+                    if definition.get("function", {}).get("name") != "recall"
+                ]
             if not self.memory_enabled:
                 definitions = [
                     definition
@@ -616,12 +1073,26 @@ class AgentRuntime:
                         memory_index = None
                     if memory_index is not None and memory_index.text:
                         system = system + "\n\n" + memory_index.text
+                if self.recall_enabled:
+                    system = system + (
+                        "\n\n较早历史可能被压缩。压缩摘要会给出组号与可回查实体；"
+                        "可用 recall(group=N, offset=0) 精确展开被省略的消息，"
+                        "或用 recall(query=\"...\") 按关键词搜索。"
+                        "结果带 source_event_id，只是线索；使用前用当前代码或测试核实。"
+                    )
                 messages = [{"role": "system", "content": system}]
                 context_characters = len(system)
         except Exception as exc:
             messages = []
             context_characters = 0
             context_error = exc
+
+        if continue_session and self._conversation and len(self._conversation_meta) == len(messages):
+            message_ledger = deepcopy(self._conversation_meta)
+        else:
+            message_ledger = _ledger_for_messages(messages)
+        recall_state: dict[str, int] = {"calls": 0, "chars": 0}
+        recall_cache: dict[tuple[Any, ...], Any] = {}
 
         started_payload: dict[str, Any] = {
             "task": task,
@@ -632,6 +1103,8 @@ class AgentRuntime:
             "context_strategy": context_strategy,
             "context_characters": context_characters,
             "completion_contract": completion_contract_name,
+            "recall_mode": self.recall_mode,
+            "recall_available": self.recall_enabled,
             "memory_mode": self.memory_mode,
             "memory_available": bool(memory_index and memory_index.text),
             "memory_write_available": self.memory_write_enabled,
@@ -725,7 +1198,29 @@ class AgentRuntime:
             )
 
         try:
-            messages.append({"role": "user", "content": task})
+            def append_message(
+                message: dict[str, Any],
+                *,
+                event_id: str | None,
+                step_value: int | None,
+                type_: str,
+            ) -> None:
+                messages.append(message)
+                message_ledger.append(
+                    {
+                        "role": message.get("role"),
+                        "event_id": event_id,
+                        "step": step_value,
+                        "type": type_,
+                    }
+                )
+
+            append_message(
+                {"role": "user", "content": task},
+                event_id=started.event_id,
+                step_value=0,
+                type_="run_started",
+            )
             tool_definitions = visible_definitions()
             final_text = ""
             total_usage: dict[str, Any] = {}
@@ -762,6 +1257,8 @@ class AgentRuntime:
                             compaction = self.compactor.compact(
                                 messages,
                                 self.context_budget_chars,
+                                message_meta=message_ledger,
+                                recall_available=self.recall_enabled,
                             )
                         except CompactionError as exc:
                             return self._failed(
@@ -776,6 +1273,16 @@ class AgentRuntime:
                                 messages=messages,
                             )
                         if compaction.before_characters > self.context_budget_chars:
+                            compacted_meta = list(
+                                getattr(compaction, "message_meta", ()) or ()
+                            )
+                            if len(compacted_meta) != len(compaction.messages):
+                                compacted_meta = _ledger_for_messages(
+                                    list(compaction.messages)
+                                )
+                            compacted_ids = [
+                                meta.get("event_id") for meta in compacted_meta
+                            ]
                             compacted_event = emit(
                                 "context_compacted",
                                 {
@@ -786,14 +1293,21 @@ class AgentRuntime:
                                     "before_characters": compaction.before_characters,
                                     "after_characters": compaction.after_characters,
                                     "dropped_message_count": compaction.dropped_message_count,
-                                    "messages": _json_safe(
-                                        [dict(message) for message in compaction.messages]
-                                    ),
+                                    "messages": _trace_messages(compaction.messages, 0),
+                                    "message_event_ids": compacted_ids,
+                                    "manifest": getattr(compaction, "manifest", None),
+                                    "recall_available": self.recall_enabled,
                                     "summary": compaction.summary,
                                 },
                                 parent_id=turn_parent_id,
                             )
                             messages = [dict(message) for message in compaction.messages]
+                            for meta in compacted_meta:
+                                if meta.get("type") == "summary" and not meta.get("event_id"):
+                                    meta["event_id"] = compacted_event.event_id
+                            message_ledger = [
+                                dict(meta) for meta in compacted_meta
+                            ]
                             turn_parent_id = compacted_event.event_id
                             self._last_compaction_fingerprint = _messages_fingerprint(messages)
                         else:
@@ -806,6 +1320,7 @@ class AgentRuntime:
                     {
                         "step": step,
                         "message_count": len(messages),
+                        "message_event_ids": _message_event_ids(message_ledger, len(messages)),
                         "tool_count": len(tool_definitions),
                         "messages": _trace_messages(messages, self.max_observation_chars),
                         "tools": [
@@ -845,7 +1360,12 @@ class AgentRuntime:
                     parent_id=request_event.event_id,
                     usage=response.usage,
                 )
-                messages.append(_assistant_message(response))
+                append_message(
+                    _assistant_message(response),
+                    event_id=response_event.event_id,
+                    step_value=step,
+                    type_="model_responded",
+                )
                 if not response.tool_calls and not (response.text or "").strip():
                     # Some models occasionally end a step with an empty reply
                     # and no tool call (finish_reason=stop, content="").  Treat
@@ -864,7 +1384,6 @@ class AgentRuntime:
                                     "要么调用工具继续工作，不要返回空内容。"
                                 ),
                             }
-                            messages.append(retry_message)
                             retry_event = emit(
                                 "empty_reply_retried",
                                 {
@@ -872,6 +1391,12 @@ class AgentRuntime:
                                     "retry": empty_retries,
                                 },
                                 parent_id=response_event.event_id,
+                            )
+                            append_message(
+                                retry_message,
+                                event_id=retry_event.event_id,
+                                step_value=step,
+                                type_="empty_reply_retried",
                             )
                             try:
                                 retried = self.model.complete(
@@ -911,7 +1436,12 @@ class AgentRuntime:
                                 parent_id=retry_event.event_id,
                                 usage=retried.usage,
                             )
-                            messages.append(_assistant_message(retried))
+                            append_message(
+                                _assistant_message(retried),
+                                event_id=retried_event.event_id,
+                                step_value=step,
+                                type_="model_responded",
+                            )
                             if retried.tool_calls or (retried.text or "").strip():
                                 response = retried
                                 response_event = retried_event
@@ -1004,11 +1534,14 @@ class AgentRuntime:
                                 repeated_tool_failure_count=repeated_tool_failure_count,
                                 patch_review=patch_review,
                             )
-                        messages.append(
+                        append_message(
                             {
                                 "role": "user",
                                 "content": completion.feedback,
-                            }
+                            },
+                            event_id=completion_event.event_id,
+                            step_value=step,
+                            type_="completion_decided",
                         )
                         turn_parent_id = completion_event.event_id
                         continue
@@ -1039,9 +1572,11 @@ class AgentRuntime:
                     )
                     if continue_session:
                         self._conversation = deepcopy(messages)
+                        self._conversation_meta = deepcopy(message_ledger)
                         self._session_parent_id = finished_event.event_id
                     else:
                         self._conversation = []
+                        self._conversation_meta = []
                     return RunResult(
                         run_id,
                         task,
@@ -1185,6 +1720,14 @@ class AgentRuntime:
                         try:
                             executor = RuntimeToolExecutor(
                                 self.executor,
+                                (lambda arguments: self._run_recall(
+                                    arguments,
+                                    message_ledger=message_ledger,
+                                    emit=emit,
+                                    state=recall_state,
+                                    cache=recall_cache,
+                                    current_messages=messages,
+                                )) if self.recall_enabled else None,
                                 (lambda arguments: self._run_memory_read(
                                     arguments,
                                     emit=emit,
@@ -1301,7 +1844,12 @@ class AgentRuntime:
                         "tool_call_id": call.id,
                         "content": _clip(result.as_message(), self.max_observation_chars),
                     }
-                    messages.append(tool_message)
+                    append_message(
+                        tool_message,
+                        event_id=finished_tool.event_id,
+                        step_value=step,
+                        type_=("recall_tool" if call.name == "recall" else "tool_finished"),
+                    )
                     stagnation_reason = _stagnation_reason(
                         no_progress_steps=no_progress_steps,
                         no_progress_budget=self.no_progress_step_budget,
@@ -1466,9 +2014,11 @@ class AgentRuntime:
         )
         if continue_session:
             self._conversation = deepcopy([dict(message) for message in messages])
+            self._conversation_meta = _ledger_for_messages(messages)
             self._session_parent_id = failed_event.event_id
         else:
             self._conversation = []
+            self._conversation_meta = []
         return RunResult(
             run_id,
             task,
@@ -1495,14 +2045,20 @@ class RuntimeToolExecutor:
 
     def __init__(
         self, base: ToolExecutor,
+        recall: Callable[[Mapping[str, Any]], ToolResult] | None = None,
         read_memory: Callable[[Mapping[str, Any]], ToolResult] | None = None,
         remember: Callable[[Mapping[str, Any]], ToolResult] | None = None,
     ) -> None:
         self.base = base
+        self.recall = recall
         self.read_memory = read_memory
         self.remember = remember
 
     def execute(self, tool_name: str, arguments: Mapping[str, Any]) -> ToolResult:
+        if tool_name == "recall":
+            if self.recall is None:
+                raise ValueError("当前 Runtime 未启用 recall")
+            return self.recall(arguments)
         if tool_name == "read_memory":
             if self.read_memory is None:
                 raise ValueError("当前 Runtime 未启用工作区记忆")
@@ -1592,6 +2148,41 @@ def _budget(
     return parsed
 
 
+def _recall_cache_key(store: SessionStore, events: Sequence[Event]) -> tuple[Any, ...]:
+    path = getattr(store, "path", None)
+    if path is not None:
+        try:
+            stat = Path(path).stat()
+            return ("trace", str(path), stat.st_size, stat.st_mtime_ns)
+        except OSError:
+            return ("trace", str(path), len(events))
+    return ("memory", id(store), len(events))
+
+
+def _recall_hit_payload(hit: RecallHit) -> dict[str, Any]:
+    return {
+        "source_event_id": hit.source_event_id,
+        "observed_in_event_id": hit.observed_in_event_id,
+        "group": hit.group,
+        "step": hit.step,
+        "role": hit.role,
+        "type": hit.type,
+        "snippet": hit.snippet,
+        "matched_terms": list(hit.matched_terms),
+        "truncated": hit.truncated,
+        "source_trace": hit.source_trace,
+    }
+
+
+def _recall_mode(value: Any) -> str:
+    if isinstance(value, bool):
+        raise ValueError("recall 必须是 off / auto / on")
+    mode = str(value or "").strip().casefold()
+    if mode not in {"off", "auto", "on"}:
+        raise ValueError("recall 必须是 off / auto / on")
+    return mode
+
+
 def _memory_mode(value: Any) -> str:
     if isinstance(value, bool):
         raise ValueError("memory 必须是 off / read / write")
@@ -1599,6 +2190,94 @@ def _memory_mode(value: Any) -> str:
     if mode not in {"off", "read", "write"}:
         raise ValueError("memory 必须是 off / read / write")
     return mode
+
+
+def _ledger_for_messages(
+    messages: Sequence[Mapping[str, Any]],
+    event_ids: Sequence[str | None] = (),
+) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    for index, message in enumerate(messages):
+        event_id = event_ids[index] if index < len(event_ids) else None
+        result.append(
+            {
+                "role": message.get("role"),
+                "event_id": event_id if isinstance(event_id, str) and event_id else None,
+                "step": None,
+                "type": None,
+            }
+        )
+    return result
+
+
+def _message_event_ids(
+    ledger: Sequence[Mapping[str, Any]],
+    count: int,
+) -> list[str | None]:
+    result: list[str | None] = []
+    for index in range(count):
+        meta = ledger[index] if index < len(ledger) else None
+        event_id = meta.get("event_id") if isinstance(meta, Mapping) else None
+        result.append(event_id if isinstance(event_id, str) and event_id else None)
+    return result
+
+
+def _step_from_entry(entry: Mapping[str, Any]) -> int | None:
+    step_range = entry.get("step_range")
+    if isinstance(step_range, list) and step_range and isinstance(step_range[0], int):
+        return step_range[0]
+    return None
+
+
+def _clip_recall_text(value: Any, limit: int) -> tuple[str, bool]:
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
+    if limit <= 0 or len(text) <= limit:
+        return text, False
+    return text[: max(limit - 1, 0)] + "…", True
+
+
+def _recall_event_content(event: Event) -> tuple[str, str]:
+    payload = event.payload
+    if event.type == "tool_finished":
+        output = payload.get("output")
+        text = output if isinstance(output, str) else str(output or "")
+        if not payload.get("success"):
+            error = payload.get("error")
+            error_text = error if isinstance(error, str) else str(error or "")
+            prefix = "工具执行失败"
+            if error_text and error_text != text:
+                prefix += f"（{error_text}）"
+            if text and text != error_text:
+                text = f"{prefix}:\n{text}"
+            else:
+                text = prefix
+        return "tool", text
+    if event.type == "model_responded":
+        text = payload.get("text")
+        text = text if isinstance(text, str) else str(text or "")
+        calls = payload.get("tool_calls") or []
+        if not text and isinstance(calls, list):
+            names = [
+                str(call.get("name"))
+                for call in calls
+                if isinstance(call, Mapping) and call.get("name")
+            ]
+            if names:
+                text = "工具调用: " + ", ".join(names)
+        return "assistant", text
+    if event.type == "run_started":
+        return "user", str(payload.get("task") or "")
+    if event.type == "completion_decided":
+        feedback = payload.get("feedback")
+        if isinstance(feedback, str) and feedback:
+            return "user", feedback
+        missing = payload.get("missing") or []
+        return "user", "完成契约未满足：" + ", ".join(str(item) for item in missing)
+    if event.type == "empty_reply_retried":
+        return "user", "你刚才返回了空回复。请重新回答：要么给出最终文本，要么调用工具继续工作，不要返回空内容。"
+    if event.type == "context_compacted":
+        return "system", str(payload.get("summary") or "")
+    return "unknown", json.dumps(payload, ensure_ascii=False, default=str)
 
 
 def _clip(value: Any, limit: int) -> str:

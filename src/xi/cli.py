@@ -143,6 +143,7 @@ _HELP_TEXT = """Xi 常用命令
   --memory=read                开启只读记忆
   --memory=write               开启模型写入候选（需审核）
   --context-budget-chars N     开启上下文压缩
+  --recall=auto                压缩后允许回查（默认）
   --mode implement             允许改代码/跑命令
 
 更多
@@ -265,6 +266,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--context-budget-chars",
         type=int,
         help="显式启用上下文压缩的字符预算；默认关闭（不是 token 计数）",
+    )
+    parser.add_argument(
+        "--recall",
+        choices=("off", "auto", "on"),
+        default="auto",
+        help=(
+            "压缩历史回查：off 不注册 recall；auto 仅在启用 --context-budget-chars "
+            "时注册；on 始终注册。默认 auto"
+        ),
     )
     parser.add_argument(
         "--memory",
@@ -751,6 +761,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             auto_approve=args.auto_approve,
             approval_callback=_approval_prompt,
             context_budget_chars=context_budget_chars,
+            recall=args.recall,
             memory=args.memory,
             workspace_metadata=(
                 worktree_record.summary() if worktree_record else goal_workspace_metadata

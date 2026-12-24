@@ -63,7 +63,7 @@ class DefaultPolicy(Policy):
     """
 
     allowed_tools = frozenset({
-        "read_file", "search_code", "apply_patch", "run_command",
+        "read_file", "search_code", "apply_patch", "run_command", "recall",
         "read_memory", "remember",
     })
     safe_command_patterns = (
